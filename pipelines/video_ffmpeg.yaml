@@ -1,0 +1,97 @@
+# Real-time MP4/RTSP/camera vision pipeline for LMFlow -ffmpeg SDK builds.
+# Run with:
+#   LMFLOW_KERNEL_PATH=$PWD/build ./sdk/bin/lmflow run pipelines/video_ffmpeg.yaml \
+#     --trace build/video.trace.json --diag-dot build/video.diag.dot -- \
+#     video_path=/path/to/input.mp4 model_path=assets/ssd_mobilenet_v1_12.onnx \
+#     output_dir=build/video_out
+
+stats: full
+
+executors:
+  - { name: io,    type: ThreadPoolExecutor, num_threads: 1 }
+  - { name: infer, type: ThreadPoolExecutor, num_threads: 2 }
+  - { name: post,  type: ThreadPoolExecutor, num_threads: 1 }
+
+nodes:
+  - name: demux
+    kernel: VideoFileRead
+    executor: io
+    output_ports: [encoded]
+    options:
+      path: "${video_path}"
+
+  - name: decode
+    kernel: VideoDecode
+    executor: io
+    input_ports: [encoded]
+    output_ports: [raw_frame]
+    on_error: skip
+
+  - name: preprocess
+    kernel: ResizeKernel
+    executor: io
+    input_ports: [raw_frame]
+    output_ports: [resized]
+    input_queues:
+      packets: 4
+    on_error: skip
+    options:
+      width: 300
+      height: 300
+
+  - name: detector
+    kernel: OnnxDetect
+    executor: infer
+    max_in_flight: 2
+    input_ports: [resized]
+    output_ports: [detections]
+    input_queues:
+      packets: 4
+    on_error: skip
+    options:
+      model_path: "${model_path}"
+      input_width: 300
+      input_height: 300
+      conf_threshold: 0.30
+      intra_op_threads: 1
+
+  - name: confidence_router
+    type: route
+    input_ports: [detections]
+    output_ports: [high_conf, review, low_conf]
+    mode: first
+    routes:
+      - to: high_conf
+        when: { metadata: confidence, op: gte, value: 0.70 }
+      - to: review
+        when: { metadata: confidence, op: gte, value: 0.35 }
+      - to: low_conf
+        default: true
+
+  - name: draw_boxes
+    kernel: OnnxDrawBoxes
+    executor: post
+    input_ports: [high_conf]
+    output_ports: [annotated]
+    options: { color_r: 32, color_g: 220, color_b: 96, thickness: 2 }
+
+  - name: high_sink
+    kernel: OnnxJsonSink
+    executor: post
+    input_ports: [annotated]
+    options:
+      branch: "high_conf"
+      output_path: "${output_dir}/high_conf.jsonl"
+
+  - name: review_sink
+    kernel: OnnxJsonSink
+    executor: post
+    input_ports: [review]
+    options:
+      branch: "review"
+      output_path: "${output_dir}/review.jsonl"
+
+  - name: low_sink
+    kernel: SinkKernel
+    executor: post
+    input_ports: [low_conf]

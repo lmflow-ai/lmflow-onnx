@@ -1,0 +1,24 @@
+name: lmflow-onnx
+version: 0.6.0
+abi:
+  core: 6
+  plugin: 3
+description: Out-of-tree ONNX Runtime real-time vision inference plugin for LMFlow
+license: Apache-2.0
+kernels:
+  - name: OnnxDetect
+    description: Runs ONNX Runtime inference on RGB uint8 Mats (SSD-MobileNetV1, YOLOv8, or grid-score models), attaches zero-copy metadata (confidence, num_detections, top_class, detections_json), and optionally rejects corrupt all-zero frames for on_error=skip isolation.
+    inputs:
+      image: Buffer
+    outputs:
+      detections: Buffer
+  - name: OnnxDrawBoxes
+    description: Draws bounding boxes from detections_json packet metadata onto RGB uint8 Mats (zero external imaging dependencies).
+    inputs:
+      image: Buffer
+    outputs:
+      annotated: Buffer
+  - name: OnnxJsonSink
+    description: Writes per-frame JSONL records (timestamp, branch, confidence, num_detections, top_class) to disk and emits lmflow counters.
+    inputs:
+      input: Buffer

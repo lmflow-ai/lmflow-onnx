@@ -1,0 +1,99 @@
+# Flagship LMFlow + ONNX Runtime real-time vision pipeline.
+# Runs IDENTICALLY in:
+#   1. Python prototype: python3 python/run_prototype.py  (high_sink_kernel=PyAlertSink, high_sink_executor=host)
+#   2. Native CLI:       LMFLOW_KERNEL_PATH=build lmflow run pipelines/vision_detect.yaml --trace ... --diag-dot ... -- ...
+#                        (high_sink_kernel=OnnxJsonSink, high_sink_executor=post, zero Python dependency)
+
+stats: full
+
+executors:
+  - { name: io,    type: ThreadPoolExecutor, num_threads: 2 }
+  - name: infer
+    type: ThreadPoolExecutor
+    num_threads: ${infer_threads}
+  - { name: post,  type: ThreadPoolExecutor, num_threads: 1 }
+  - { name: host,  type: DelegatingExecutor }
+
+nodes:
+  - name: source
+    kernel: ImageSequenceRead
+    executor: io
+    output_ports: [raw_frame]
+    options:
+      pattern: "${frames_pattern}"
+      count: ${frame_count}
+
+  - name: preprocess
+    kernel: ResizeKernel
+    executor: io
+    input_ports: [raw_frame]
+    output_ports: [resized]
+    input_queues:
+      packets: ${queue_capacity}
+    on_error: skip
+    options:
+      width: ${input_width}
+      height: ${input_height}
+
+  - name: detector
+    kernel: OnnxDetect
+    executor: infer
+    max_in_flight: ${infer_concurrency}
+    input_ports: [resized]
+    output_ports: [detections]
+    input_queues:
+      packets: ${queue_capacity}
+    on_error: skip
+    options:
+      model_path: "${model_path}"
+      input_width: ${input_width}
+      input_height: ${input_height}
+      conf_threshold: 0.25
+      iou_threshold: 0.45
+      intra_op_threads: 1
+      fail_on_corrupt_frame: ${fail_on_corrupt_frame}
+
+  - name: confidence_router
+    type: route
+    input_ports: [detections]
+    output_ports: [high_conf, review, low_conf]
+    mode: first
+    routes:
+      - to: high_conf
+        when: { metadata: confidence, op: gte, value: 0.70 }
+      - to: review
+        when: { metadata: confidence, op: gte, value: 0.35 }
+      - to: low_conf
+        default: true
+
+  - name: draw_boxes
+    kernel: OnnxDrawBoxes
+    executor: post
+    input_ports: [high_conf]
+    output_ports: [annotated]
+    options:
+      color_r: 32
+      color_g: 220
+      color_b: 96
+      thickness: 2
+
+  - name: high_sink
+    kernel: "${high_sink_kernel}"
+    executor: "${high_sink_executor}"
+    input_ports: [annotated]
+    options:
+      branch: "high_conf"
+      output_path: "${output_dir}/high_conf.jsonl"
+
+  - name: review_sink
+    kernel: OnnxJsonSink
+    executor: post
+    input_ports: [review]
+    options:
+      branch: "review"
+      output_path: "${output_dir}/review.jsonl"
+
+  - name: low_sink
+    kernel: SinkKernel
+    executor: post
+    input_ports: [low_conf]

@@ -1,0 +1,116 @@
+cmake_minimum_required(VERSION 3.18)
+project(lmflow_onnx VERSION 0.6.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+find_package(lmflow CONFIG REQUIRED)
+
+# Locate ONNX Runtime via -DONNXRUNTIME_ROOT=<dir>, CMAKE_PREFIX_PATH, or system paths.
+set(ONNXRUNTIME_ROOT "" CACHE PATH "Root directory of extracted ONNX Runtime archive (containing include/ and lib/)")
+set(_ort_hints "")
+if(ONNXRUNTIME_ROOT)
+  list(APPEND _ort_hints "${ONNXRUNTIME_ROOT}")
+endif()
+if(DEFINED ENV{ONNXRUNTIME_ROOT})
+  list(APPEND _ort_hints "$ENV{ONNXRUNTIME_ROOT}")
+endif()
+
+find_path(ONNXRUNTIME_INCLUDE_DIR
+  NAMES onnxruntime_c_api.h
+  HINTS ${_ort_hints}
+  PATH_SUFFIXES include include/onnxruntime include/onnxruntime/core/session
+)
+find_library(ONNXRUNTIME_LIBRARY
+  NAMES onnxruntime
+  HINTS ${_ort_hints}
+  PATH_SUFFIXES lib lib64
+)
+if(NOT ONNXRUNTIME_INCLUDE_DIR OR NOT ONNXRUNTIME_LIBRARY)
+  message(FATAL_ERROR
+    "ONNX Runtime not found. Pass -DONNXRUNTIME_ROOT=/path/to/onnxruntime-<platform>-<ver> "
+    "containing include/onnxruntime_c_api.h and lib/libonnxruntime.{so,dylib,lib}.")
+endif()
+get_filename_component(ONNXRUNTIME_LIB_DIR "${ONNXRUNTIME_LIBRARY}" DIRECTORY)
+message(STATUS "Found ONNX Runtime: ${ONNXRUNTIME_LIBRARY} (headers: ${ONNXRUNTIME_INCLUDE_DIR})")
+
+# Build out-of-tree plugin binary (.so/.dylib/.dll) usable by both lmflow CLI and Python.
+lmflow_add_plugin(lmflow_onnx
+  src/plugin.cc
+)
+target_include_directories(lmflow_onnx PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${ONNXRUNTIME_INCLUDE_DIR}"
+)
+target_link_libraries(lmflow_onnx PRIVATE "${ONNXRUNTIME_LIBRARY}")
+if(UNIX)
+  set_target_properties(lmflow_onnx PROPERTIES
+    BUILD_RPATH "${ONNXRUNTIME_LIB_DIR}"
+    INSTALL_RPATH "${ONNXRUNTIME_LIB_DIR}"
+  )
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+  set(_demo_assets_dir "${CMAKE_CURRENT_BINARY_DIR}/test_assets")
+  set(_demo_model "${_demo_assets_dir}/tiny_vision_detector.onnx")
+
+  add_custom_command(
+    OUTPUT "${_demo_model}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_demo_assets.py"
+      --out-dir "${_demo_assets_dir}" --frames 30 --width 320 --height 240 --inject-corrupt 2
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_demo_assets.py"
+    COMMENT "Generating deterministic ONNX opset-17 CNN detector and test frames"
+  )
+  add_custom_target(lmflow_onnx_test_assets ALL DEPENDS "${_demo_model}")
+
+  # 1. Standalone KernelRunner C++ unit test.
+  add_executable(onnx_plugin_test tests/onnx_plugin_test.cc)
+  target_include_directories(onnx_plugin_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${ONNXRUNTIME_INCLUDE_DIR}"
+  )
+  target_link_libraries(onnx_plugin_test PRIVATE lmflow::core_static "${ONNXRUNTIME_LIBRARY}")
+  if(UNIX)
+    set_target_properties(onnx_plugin_test PROPERTIES BUILD_RPATH "${ONNXRUNTIME_LIB_DIR}")
+  endif()
+  add_dependencies(onnx_plugin_test lmflow_onnx_test_assets)
+  add_test(NAME onnx_plugin_test COMMAND onnx_plugin_test "${_demo_model}")
+
+  # 2. CLI contract probing and flagship vision pipeline smoke test.
+  if(TARGET lmflow::cli)
+    add_test(
+      NAME cli_onnx_contracts
+      COMMAND "${Python3_EXECUTABLE}" -c
+        "import json, os, subprocess, sys; env = dict(os.environ, LMFLOW_KERNEL_PATH=sys.argv[2]); out = subprocess.check_output([sys.argv[1], 'kernels', '--json', '--contracts'], env=env, text=True); by_name = {k['name']: k for k in json.loads(out)['kernels']}; [exec('assert by_name[n][\"contract\"][\"status\"] == \"declared\", by_name[n]') for n in ('OnnxDetect', 'OnnxDrawBoxes', 'OnnxJsonSink')]; print('cli_onnx_contracts: OK (OnnxDetect, OnnxDrawBoxes, OnnxJsonSink)')"
+        "$<TARGET_FILE:lmflow::cli>"
+        "$<TARGET_FILE_DIR:lmflow_onnx>"
+    )
+
+    add_test(
+      NAME cli_vision_pipeline_smoke
+      COMMAND "${CMAKE_COMMAND}" -E env
+        "LMFLOW_KERNEL_PATH=$<TARGET_FILE_DIR:lmflow_onnx>"
+        "$<TARGET_FILE:lmflow::cli>" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/pipelines/vision_detect.yaml"
+        --trace "${CMAKE_CURRENT_BINARY_DIR}/vision.trace.json"
+        --diag-dot "${CMAKE_CURRENT_BINARY_DIR}/vision.diag.dot"
+        --
+        "frames_pattern=${_demo_assets_dir}/frames/frame_%04d.png"
+        "frame_count=30"
+        "queue_capacity=64"
+        "input_width=160"
+        "input_height=160"
+        "infer_threads=2"
+        "infer_concurrency=2"
+        "model_path=${_demo_model}"
+        "fail_on_corrupt_frame=true"
+        "high_sink_kernel=OnnxJsonSink"
+        "high_sink_executor=post"
+        "output_dir=${CMAKE_CURRENT_BINARY_DIR}/cli_out"
+    )
+  endif()
+endif()

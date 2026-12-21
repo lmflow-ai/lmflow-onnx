@@ -1,0 +1,112 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request: {}
+  workflow_dispatch:
+    inputs:
+      lmflow_tag:
+        description: "LMFlow release tag to download the prebuilt native SDK from (e.g. v0.5.1; auto-detects or falls back to main)"
+        required: false
+        default: "auto"
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64 (LMFlow SDK + ONNX Runtime)
+            os: ubuntu-24.04
+            ort_url: https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-linux-x64-1.20.1.tgz
+            ort_dir: onnxruntime-linux-x64-1.20.1
+            sdk_suffix: linux-x86_64
+          - name: macos-arm64 (LMFlow SDK + ONNX Runtime)
+            os: macos-15
+            ort_url: https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-osx-arm64-1.20.1.tgz
+            ort_dir: onnxruntime-osx-arm64-1.20.1
+            sdk_suffix: macos-arm64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies for asset generator & benchmark
+        run: python3 -m pip install --upgrade numpy pillow
+
+      - name: Download ONNX Runtime C/C++ SDK (v1.20.1)
+        run: |
+          mkdir -p /tmp/ort
+          curl -fL "${{ matrix.ort_url }}" -o /tmp/ort/ort.tgz
+          tar -xzf /tmp/ort/ort.tgz -C /tmp/ort
+
+      - name: Resolve LMFlow native SDK (prebuilt release archive or main fallback)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LMFLOW_TAG: ${{ inputs.lmflow_tag || 'auto' }}
+          SDK_SUFFIX: ${{ matrix.sdk_suffix }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/lmflow-archive /tmp/lmflow-sdk
+          USE_RELEASE=false
+          if [ "$LMFLOW_TAG" != "main" ]; then
+            if [ "$LMFLOW_TAG" = "auto" ]; then
+              TAG=$(gh release view --repo laomou/lmflow --json tagName --jq .tagName 2>/dev/null || true)
+            else
+              TAG="$LMFLOW_TAG"
+            fi
+            if [ -n "$TAG" ]; then
+              ASSET="lmflow-${TAG}-${SDK_SUFFIX}.tar.gz"
+              if gh release download "$TAG" --repo laomou/lmflow --pattern "$ASSET" --dir /tmp/lmflow-archive 2>/dev/null; then
+                tar xzf "/tmp/lmflow-archive/${ASSET}" -C /tmp/lmflow-sdk --strip-components=1
+                if grep -q "lmflow_add_plugin" /tmp/lmflow-sdk/lib/cmake/lmflow/lmflowConfig.cmake 2>/dev/null; then
+                  echo "Using prebuilt LMFlow SDK laomou/lmflow@${TAG} (${ASSET})"
+                  USE_RELEASE=true
+                else
+                  echo "Release ${TAG} predates lmflow_add_plugin; falling back to building laomou/lmflow@main"
+                  rm -rf /tmp/lmflow-sdk/*
+                fi
+              fi
+            fi
+          fi
+          if [ "$USE_RELEASE" = "false" ]; then
+            git clone --depth 1 https://github.com/laomou/lmflow.git /tmp/lmflow-src
+            cmake -S /tmp/lmflow-src -B /tmp/lmflow-build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DLMFLOW_BUILD_CLI=ON \
+              -DLMFLOW_BUILD_SHARED_LIBS=OFF \
+              -DLMFLOW_BUILD_TESTS=OFF
+            cmake --build /tmp/lmflow-build --parallel
+            cmake --install /tmp/lmflow-build --prefix /tmp/lmflow-sdk
+          fi
+
+      - name: Configure and build lmflow-onnx plugin
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="/tmp/lmflow-sdk" \
+            -DONNXRUNTIME_ROOT="/tmp/ort/${{ matrix.ort_dir }}" \
+            -DPython3_EXECUTABLE="$(which python3)"
+          cmake --build build --parallel
+
+      - name: Run CTest (C++ unit + CLI contract probe + end-to-end --trace/--diag-dot)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Run benchmark smoke test (4 arms + --trace/--diag-dot diagnosis)
+        run: |
+          python3 scripts/generate_demo_assets.py --out-dir build/ci_bench_assets --frames 30 --width 160 --height 160 --inject-corrupt 2
+          python3 benchmarks/run_benchmark.py \
+            --cli /tmp/lmflow-sdk/bin/lmflow \
+            --plugin-dir build \
+            --yaml pipelines/vision_detect.yaml \
+            --model build/ci_bench_assets/tiny_vision_detector.onnx \
+            --frames-pattern "build/ci_bench_assets/frames/frame_%04d.png" \
+            --frame-count 30 --input-width 160 --input-height 160 --tuned-concurrency 2 \
+            --ort-root "/tmp/ort/${{ matrix.ort_dir }}" \
+            --out-dir build/ci_bench_out
