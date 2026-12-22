@@ -1,6 +1,6 @@
 # lmflow-onnx
 
-Flagship out-of-tree **ONNX Runtime** vision inference plugin and end-to-end benchmark suite for [LMFlow](https://github.com/laomou/lmflow).
+Flagship out-of-tree **ONNX Runtime** vision inference plugin and end-to-end benchmark suite for [LMFlow](https://github.com/lmflow-ai/lmflow).
 
 Built strictly against the public **LMFlow CMake SDK** (`find_package(lmflow CONFIG REQUIRED)` + `lmflow_add_plugin()`), **Core ABI v6**, and **Plugin ABI v3** — zero LMFlow internal headers, zero Bazel, one compiled plugin binary that runs identically in **both** the native `lmflow` CLI and Python via `lmflow.load_plugin()`.
 
@@ -43,7 +43,7 @@ flowchart LR
 
 ### 1. Prerequisites
 
-- **LMFlow `v0.5.1+` native SDK** (prebuilt archive from [LMFlow Releases](https://github.com/laomou/lmflow/releases), or built with `LMFLOW_BUILD_CLI=ON`, exporting `lmflow::plugin`, `lmflow_add_plugin()`, and `lmflow::cli`).
+- **LMFlow `v0.5.1+` native SDK** (prebuilt archive from [LMFlow Releases](https://github.com/lmflow-ai/lmflow/releases), or built with `LMFLOW_BUILD_CLI=ON`, exporting `lmflow::plugin`, `lmflow_add_plugin()`, and `lmflow::cli`).
 - **ONNX Runtime C/C++ SDK** (tested with v1.20.1, [GitHub Releases](https://github.com/microsoft/onnxruntime/releases/tag/v1.20.1)).
 - CMake >= 3.18, Ninja (or Make), C++17 compiler.
 - Optional for asset generation / Python prototype / benchmark: Python 3.8+, `numpy`, `pillow`.

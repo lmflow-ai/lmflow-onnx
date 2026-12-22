@@ -57,26 +57,26 @@ jobs:
           USE_RELEASE=false
           if [ "$LMFLOW_TAG" != "main" ]; then
             if [ "$LMFLOW_TAG" = "auto" ]; then
-              TAG=$(gh release view --repo laomou/lmflow --json tagName --jq .tagName 2>/dev/null || true)
+              TAG=$(gh release view --repo lmflow-ai/lmflow --json tagName --jq .tagName 2>/dev/null || true)
             else
               TAG="$LMFLOW_TAG"
             fi
             if [ -n "$TAG" ]; then
               ASSET="lmflow-${TAG}-${SDK_SUFFIX}.tar.gz"
-              if gh release download "$TAG" --repo laomou/lmflow --pattern "$ASSET" --dir /tmp/lmflow-archive 2>/dev/null; then
+              if gh release download "$TAG" --repo lmflow-ai/lmflow --pattern "$ASSET" --dir /tmp/lmflow-archive 2>/dev/null; then
                 tar xzf "/tmp/lmflow-archive/${ASSET}" -C /tmp/lmflow-sdk --strip-components=1
                 if grep -q "lmflow_add_plugin" /tmp/lmflow-sdk/lib/cmake/lmflow/lmflowConfig.cmake 2>/dev/null; then
-                  echo "Using prebuilt LMFlow SDK laomou/lmflow@${TAG} (${ASSET})"
+                  echo "Using prebuilt LMFlow SDK lmflow-ai/lmflow@${TAG} (${ASSET})"
                   USE_RELEASE=true
                 else
-                  echo "Release ${TAG} predates lmflow_add_plugin; falling back to building laomou/lmflow@main"
+                  echo "Release ${TAG} predates lmflow_add_plugin; falling back to building lmflow-ai/lmflow@main"
                   rm -rf /tmp/lmflow-sdk/*
                 fi
               fi
             fi
           fi
           if [ "$USE_RELEASE" = "false" ]; then
-            git clone --depth 1 https://github.com/laomou/lmflow.git /tmp/lmflow-src
+            git clone --depth 1 https://github.com/lmflow-ai/lmflow.git /tmp/lmflow-src
             cmake -S /tmp/lmflow-src -B /tmp/lmflow-build \
               -DCMAKE_BUILD_TYPE=Release \
               -DLMFLOW_BUILD_CLI=ON \
