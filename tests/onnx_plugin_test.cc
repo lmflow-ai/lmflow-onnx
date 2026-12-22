@@ -168,6 +168,148 @@ void TestDrawBoxesAndJsonSink(const std::filesystem::path& tmp_dir) {
   CHECK(line.find("\"category\":\"person\"") != std::string::npos);
 }
 
+#if LMFLOW_ONNX_HAS_GPU_BUFFER
+void TestGpuBufferZeroCopyInference(const std::string& model_path,
+                                    const std::filesystem::path& tmp_dir) {
+  lmflow::gpu::RegisterType();
+  lmflow::KernelRunner runner("OnnxDetect", 1, 1);
+  const std::string opts =
+      std::string(R"({"model_path":")") + model_path +
+      R"(","conf_threshold":0.25,"iou_threshold":0.45,"intra_op_threads":1,"fail_on_corrupt_frame":true})";
+  CHECK(runner.set_options_json(opts.c_str()).ok());
+  CHECK(runner.initialize().ok());
+  CHECK(runner.begin_run().ok());
+
+  constexpr int kH = 160;
+  constexpr int kW = 160;
+  struct MockGpuTensor {
+    std::vector<float> nchw;
+    int sync_waits = 0;
+    int maps = 0;
+    int unmaps = 0;
+  };
+  auto gpu_tensor = std::make_shared<MockGpuTensor>();
+  gpu_tensor->nchw.resize(static_cast<size_t>(3 * kH * kW));
+  const size_t plane = static_cast<size_t>(kH * kW);
+  for (int y = 0; y < kH; ++y) {
+    for (int x = 0; x < kW; ++x) {
+      const bool in_box =
+          (y >= kH / 4 && y < (kH * 3) / 4 && x >= kW / 4 && x < (kW * 3) / 4);
+      const float r = (in_box ? 245.0f : 36.0f) / 255.0f;
+      const float g = (in_box ? 20.0f : 36.0f) / 255.0f;
+      const float b = (in_box ? 20.0f : 36.0f) / 255.0f;
+      const size_t off = static_cast<size_t>(y) * kW + x;
+      gpu_tensor->nchw[off] = r;
+      gpu_tensor->nchw[plane + off] = g;
+      gpu_tensor->nchw[2 * plane + off] = b;
+    }
+  }
+  LMFlowGpuBuffer tdesc = lmflow::gpu::MakeDescriptor();
+  tdesc.handle_kind = LMFLOW_GPU_HANDLE_HOST_BUFFER;
+  tdesc.memory_space = LMFLOW_GPU_MEMORY_UNIFIED;
+  tdesc.format = LMFLOW_GPU_FORMAT_TENSOR;
+  tdesc.width = kW;
+  tdesc.height = kH;
+  tdesc.channels = 3;
+  const int64_t tshape[4] = {1, 3, kH, kW};
+  lmflow::gpu::SetTensorShape(tdesc, 4, tshape, LMFLOW_DTYPE_F32,
+                              LMFLOW_GPU_LAYOUT_NCHW);
+  tdesc.handle.host_buffer.ptr = gpu_tensor->nchw.data();
+  tdesc.handle.host_buffer.size = tdesc.byte_size;
+  tdesc.owner_ctx = gpu_tensor.get();
+  tdesc.sync.kind = LMFLOW_GPU_SYNC_CALLBACK;
+  tdesc.sync.sync_ctx = gpu_tensor.get();
+  tdesc.sync.wait_fn = [](void* ctx, uint64_t) -> int {
+    static_cast<MockGpuTensor*>(ctx)->sync_waits += 1;
+    return LMFLOW_OK;
+  };
+  tdesc.host_map = [](void* ctx, void** p, size_t* n) -> int {
+    auto* o = static_cast<MockGpuTensor*>(ctx);
+    o->maps += 1;
+    *p = o->nchw.data();
+    *n = o->nchw.size() * sizeof(float);
+    return LMFLOW_OK;
+  };
+  tdesc.host_unmap = [](void* ctx, void*) {
+    auto* o = static_cast<MockGpuTensor*>(ctx);
+    o->unmaps += 1;
+  };
+
+  CHECK(runner.add_input(0, lmflow::gpu::MakePacket(tdesc, gpu_tensor)).ok());
+  CHECK(runner.process(100).ok());
+  auto out_t = runner.try_next(0);
+  CHECK(out_t.has_value());
+  CHECK(gpu_tensor->sync_waits == 1 && gpu_tensor->maps == 1 && gpu_tensor->unmaps == 1);
+  CHECK(lmflow::gpu::TryGet(*out_t) != nullptr);
+  double conf_t = 0.0;
+  const char* cat_t = nullptr;
+  const char* src_t = nullptr;
+  CHECK(out_t->Metadata("confidence", &conf_t) && conf_t >= 0.70);
+  CHECK(out_t->Metadata("category", &cat_t) && std::string(cat_t) == "person");
+  CHECK(out_t->Metadata("input_source", &src_t) &&
+        std::string(src_t) == "gpu_tensor_zero_copy");
+  const std::string src_t_str(src_t);
+
+  const std::filesystem::path gpu_jsonl = tmp_dir / "gpu_sink_test.jsonl";
+  lmflow::KernelRunner sink("OnnxJsonSink", 1, 0);
+  const std::string sopts =
+      std::string(R"({"branch":"gpu_zero_copy","output_path":")") +
+      gpu_jsonl.string() + R"("})";
+  CHECK(sink.set_options_json(sopts.c_str()).ok());
+  CHECK(sink.initialize().ok());
+  CHECK(sink.begin_run().ok());
+  CHECK(sink.add_input(0, std::move(*out_t)).ok());
+  CHECK(sink.process(100).ok());
+  CHECK(sink.end_run().ok());
+  CHECK(sink.shutdown().ok());
+  std::ifstream ifs(gpu_jsonl);
+  std::string line;
+  CHECK(std::getline(ifs, line));
+  CHECK(line.find("\"input_source\":\"gpu_tensor_zero_copy\"") != std::string::npos);
+
+  auto raw_rgb = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(kH * kW * 3), 36);
+  for (int y = kH / 4; y < (kH * 3) / 4; ++y) {
+    for (int x = kW / 4; x < (kW * 3) / 4; ++x) {
+      uint8_t* px = raw_rgb->data() + (static_cast<size_t>(y) * kW + x) * 3;
+      px[0] = 46;
+      px[1] = 56;
+      px[2] = 172;
+    }
+  }
+  LMFlowGpuBuffer idesc = lmflow::gpu::MakeDescriptor();
+  idesc.handle_kind = LMFLOW_GPU_HANDLE_HOST_BUFFER;
+  idesc.memory_space = LMFLOW_GPU_MEMORY_HOST_PINNED;
+  idesc.format = LMFLOW_GPU_FORMAT_RGB8;
+  idesc.dtype = LMFLOW_DTYPE_U8;
+  idesc.width = kW;
+  idesc.height = kH;
+  idesc.channels = 3;
+  idesc.plane_count = 1;
+  idesc.planes[0].stride = static_cast<uint32_t>(kW * 3);
+  idesc.planes[0].height = kH;
+  idesc.byte_size = raw_rgb->size();
+  idesc.host_ptr = raw_rgb->data();
+  idesc.handle.host_buffer.ptr = raw_rgb->data();
+  idesc.handle.host_buffer.size = raw_rgb->size();
+  CHECK(runner.add_input(0, lmflow::gpu::MakePacket(idesc, raw_rgb)).ok());
+  CHECK(runner.process(101).ok());
+  auto out_i = runner.try_next(0);
+  CHECK(out_i.has_value());
+  double conf_i = 0.0;
+  const char* cat_i = nullptr;
+  const char* src_i = nullptr;
+  CHECK(out_i->Metadata("confidence", &conf_i) && conf_i >= 0.35 && conf_i < 0.70);
+  CHECK(out_i->Metadata("category", &cat_i) && std::string(cat_i) == "vehicle");
+  CHECK(out_i->Metadata("input_source", &src_i) &&
+        std::string(src_i) == "gpu_image_mapped");
+
+  CHECK(runner.end_run().ok());
+  CHECK(runner.shutdown().ok());
+  std::cout << "  gpu_buffer: tensor(conf=" << conf_t << ", src=" << src_t_str
+            << ") + raw_rgb(conf=" << conf_i << ", src=" << src_i << ") OK\n";
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -178,6 +320,10 @@ int main(int argc, char** argv) {
   const std::string model_path = argv[1];
   TestDetectLifecycleAndConfidenceTiers(model_path);
   TestDrawBoxesAndJsonSink(std::filesystem::path(model_path).parent_path());
+#if LMFLOW_ONNX_HAS_GPU_BUFFER
+  TestGpuBufferZeroCopyInference(model_path,
+                                 std::filesystem::path(model_path).parent_path());
+#endif
   std::cout << "onnx_plugin_test: all assertions passed\n";
   return 0;
 }

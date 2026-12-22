@@ -15,7 +15,8 @@ namespace lmflow_onnx {
 class OnnxJsonSink : public lmflow::Kernel {
  public:
   static void GetContract(lmflow::Contract& c) {
-    c.InputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
+    // Reads packet metadata only; accepts both Buffer and lmflow.gpu.Buffer.
+    c.InputSetAny(0);
   }
 
   lmflow::Status Initialize(lmflow::Context& cc) override {
@@ -48,13 +49,21 @@ class OnnxJsonSink : public lmflow::Kernel {
   lmflow::Status Process(lmflow::Context& cc) override {
     const lmflow::Packet pkt = cc.Input(0);
     double confidence = 0.0;
-    const char* category = "none";
+    std::string category = "none";
+    std::string input_source;
+    const char* category_ptr = nullptr;
+    const char* input_source_ptr = nullptr;
     int64_t num_det = 0;
     double infer_ms = 0.0;
     (void)pkt.Metadata("confidence", &confidence);
-    (void)pkt.Metadata("category", &category);
+    if (pkt.Metadata("category", &category_ptr) && category_ptr) {
+      category = category_ptr;
+    }
     (void)pkt.Metadata("num_detections", &num_det);
     (void)pkt.Metadata("inference_ms", &infer_ms);
+    if (pkt.Metadata("input_source", &input_source_ptr) && input_source_ptr) {
+      input_source = input_source_ptr;
+    }
 
     ++frames_;
     detections_ += num_det;
@@ -67,9 +76,13 @@ class OnnxJsonSink : public lmflow::Kernel {
            << "{\"ts\":" << cc.InputTimestamp()
            << ",\"branch\":\"" << branch_
            << "\",\"confidence\":" << confidence
-           << ",\"category\":\"" << (category ? category : "none")
+           << ",\"category\":\"" << category
            << "\",\"num_detections\":" << num_det
-           << ",\"inference_ms\":" << infer_ms << "}\n";
+           << ",\"inference_ms\":" << infer_ms;
+      if (!input_source.empty()) {
+        ofs_ << ",\"input_source\":\"" << input_source << "\"";
+      }
+      ofs_ << "}\n";
     }
     return lmflow::Status::Ok();
   }

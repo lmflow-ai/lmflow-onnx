@@ -67,9 +67,9 @@ LMFLOW_KERNEL_PATH=$PWD/build /path/to/lmflow-sdk/bin/lmflow kernels --json --co
 ```
 
 Expected contract entries for the plugin:
-- `OnnxDetect`: `inputs: { image: Buffer }`, `outputs: { detections: Buffer }` (`status: declared`)
+- `OnnxDetect`: `inputs: { image: any }` (`Buffer` or `LMFlowGpuBuffer` `lmflow.gpu.Buffer` — pre-normalized `F32` NCHW tensor zero-copy into ORT `CreateTensorWithDataAsOrtValue` or mapped `RGB8`/`RGBA8` image), `outputs: { detections: any }` (forwards input packet with detection metadata; `status: declared`)
 - `OnnxDrawBoxes`: `inputs: { image: Buffer }`, `outputs: { annotated: Buffer }` (`status: declared`)
-- `OnnxJsonSink`: `inputs: { input: Buffer }`, `outputs: {}` (`status: declared`)
+- `OnnxJsonSink`: `inputs: { input: any }` (`Buffer` or `LMFlowGpuBuffer`), `outputs: {}` (`status: declared`)
 
 ### 4. Generate Self-Contained Demo Assets & Run End-to-End
 
