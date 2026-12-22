@@ -19,6 +19,15 @@
 
 #include <lmflow/flow.hpp>
 #include <lmflow/mat.hpp>
+#if defined(__has_include)
+#if __has_include(<lmflow/gpu_buffer.hpp>)
+#include <lmflow/gpu_buffer.hpp>
+#define LMFLOW_ONNX_HAS_GPU_BUFFER 1
+#endif
+#endif
+#ifndef LMFLOW_ONNX_HAS_GPU_BUFFER
+#define LMFLOW_ONNX_HAS_GPU_BUFFER 0
+#endif
 
 #include "coco_labels.hpp"
 
@@ -157,13 +166,24 @@ class OnnxDetect : public lmflow::Kernel {
   enum class OutputFormat { kAuto, kSsdMobilenet, kYoloV8, kGridScores };
 
   static void GetContract(lmflow::Contract& c) {
+#if LMFLOW_ONNX_HAS_GPU_BUFFER
+    // Accepts both built-in CPU Buffer and cross-plugin lmflow.gpu.Buffer;
+    // forwards the incoming packet with detection metadata attached.
+    c.InputSetAny(0);
+    c.OutputSetAny(0);
+    lmflow::gpu::RegisterType();
+#else
     c.InputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
     c.OutputSetBuiltin(0, LMFLOW_TYPE_BUFFER);
+#endif
   }
 
   ~OnnxDetect() override { ReleaseSession(); }
 
   lmflow::Status Initialize(lmflow::Context& cc) override {
+#if LMFLOW_ONNX_HAS_GPU_BUFFER
+    lmflow::gpu::RegisterType();
+#endif
     api_ = detail::GetOrtApi();
     if (!api_) return cc.Fail("OnnxDetect: failed to initialize ONNX Runtime C API");
 
@@ -276,31 +296,6 @@ class OnnxDetect : public lmflow::Kernel {
     if (!session_) return cc.Fail("OnnxDetect: session is not initialized");
 
     lmflow::Packet packet = cc.TakeInput(0);
-    LMFlowBuffer buf{};
-    if (!packet.AsBuffer(&buf)) {
-      return cc.Fail("OnnxDetect: input 0 must be a BUFFER (Mat) packet");
-    }
-    if (buf.device != LMFLOW_DEVICE_CPU) {
-      return cc.Fail("OnnxDetect: CPU Mat buffer required");
-    }
-    if (buf.ndim != 3 || buf.shape[0] < 4 || buf.shape[1] < 4 || buf.shape[2] != 3) {
-      return cc.Fail("OnnxDetect: expected 3D HxWx3 image Mat with H>=4, W>=4");
-    }
-    if (buf.dtype != LMFLOW_DTYPE_U8 && buf.dtype != LMFLOW_DTYPE_F32) {
-      return cc.Fail("OnnxDetect: expected U8 or F32 image Mat");
-    }
-    if (!buf.data) {
-      return cc.Fail("OnnxDetect: buffer data pointer is null");
-    }
-
-    const int src_h = static_cast<int>(buf.shape[0]);
-    const int src_w = static_cast<int>(buf.shape[1]);
-    const int dst_w = model_width_ > 0 ? model_width_ : src_w;
-    const int dst_h = model_height_ > 0 ? model_height_ : src_h;
-
-    if (fail_on_corrupt_frame_ && IsAllZeroFrame(buf, src_h, src_w)) {
-      return cc.Fail("OnnxDetect: corrupt all-zero dropout frame rejected");
-    }
 
     // Per-invocation tensor storage makes Process() safe for max_in_flight > 1.
     std::vector<uint8_t> u8_tensor;
@@ -308,40 +303,269 @@ class OnnxDetect : public lmflow::Kernel {
     std::vector<int64_t> input_shape;
     OrtValue* input_value = nullptr;
     std::string err;
+    int dst_w = model_width_;
+    int dst_h = model_height_;
+    const char* input_source = "cpu_buffer";
 
-    if (input_is_uint8_) {
-      if (input_is_nhwc_) {
-        input_shape = {1, dst_h, dst_w, 3};
-        PrepareU8Nhwc(buf, src_h, src_w, dst_h, dst_w, &u8_tensor);
+#if LMFLOW_ONNX_HAS_GPU_BUFFER
+    // Kept alive across OrtApi::Run when input_value wraps mapped GPU memory.
+    std::unique_ptr<lmflow::gpu::HostMapGuard> gpu_map;
+    if (const LMFlowGpuBuffer* gpu = lmflow::gpu::TryGet(packet)) {
+      try {
+        gpu_map = std::make_unique<lmflow::gpu::HostMapGuard>(*gpu);
+      } catch (const std::exception& e) {
+        return cc.Fail(
+            (std::string("OnnxDetect: GpuBuffer sync/host_map failed: ") +
+             e.what())
+                .c_str());
+      }
+      if (!gpu_map->data()) {
+        return cc.Fail("OnnxDetect: GpuBuffer mapped pointer is null");
+      }
+
+      const bool is_preprocessed_tensor =
+          (gpu->format == LMFLOW_GPU_FORMAT_TENSOR) ||
+          (gpu->ndim == 4 && gpu->tensor_shape[0] == 1);
+      if (is_preprocessed_tensor) {
+        const bool is_u8 = (gpu->dtype == LMFLOW_DTYPE_U8);
+        const bool is_f32 = (gpu->dtype == LMFLOW_DTYPE_F32);
+        if ((input_is_uint8_ && !is_u8) || (!input_is_uint8_ && !is_f32)) {
+          return cc.Fail(
+              "OnnxDetect: GpuBuffer tensor dtype does not match ONNX model "
+              "input dtype");
+        }
+        int th = 0;
+        int tw = 0;
+        int tc = 0;
+        bool tensor_nhwc = false;
+        if (gpu->ndim == 4) {
+          if (gpu->tensor_shape[0] != 1) {
+            return cc.Fail("OnnxDetect: GpuBuffer tensor batch size must be 1");
+          }
+          if (gpu->tensor_shape[1] == 3) {
+            tensor_nhwc = false;
+            tc = 3;
+            th = static_cast<int>(gpu->tensor_shape[2]);
+            tw = static_cast<int>(gpu->tensor_shape[3]);
+          } else if (gpu->tensor_shape[3] == 3) {
+            tensor_nhwc = true;
+            th = static_cast<int>(gpu->tensor_shape[1]);
+            tw = static_cast<int>(gpu->tensor_shape[2]);
+            tc = 3;
+          } else {
+            return cc.Fail(
+                "OnnxDetect: GpuBuffer 4D tensor must be [1,3,H,W] or [1,H,W,3]");
+          }
+        } else if (gpu->ndim == 3) {
+          if (gpu->tensor_shape[0] == 3) {
+            tensor_nhwc = false;
+            tc = 3;
+            th = static_cast<int>(gpu->tensor_shape[1]);
+            tw = static_cast<int>(gpu->tensor_shape[2]);
+          } else if (gpu->tensor_shape[2] == 3) {
+            tensor_nhwc = true;
+            th = static_cast<int>(gpu->tensor_shape[0]);
+            tw = static_cast<int>(gpu->tensor_shape[1]);
+            tc = 3;
+          } else {
+            return cc.Fail(
+                "OnnxDetect: GpuBuffer 3D tensor must be [3,H,W] or [H,W,3]");
+          }
+        } else {
+          return cc.Fail("OnnxDetect: GpuBuffer tensor must have rank 3 or 4");
+        }
+        if (tensor_nhwc != input_is_nhwc_) {
+          return cc.Fail(
+              "OnnxDetect: GpuBuffer tensor layout (NCHW/NHWC) does not match "
+              "ONNX model");
+        }
+        if (th < 4 || tw < 4 || tc != 3) {
+          return cc.Fail("OnnxDetect: GpuBuffer tensor spatial dims must be >= 4");
+        }
+        if ((model_height_ > 0 && th != model_height_) ||
+            (model_width_ > 0 && tw != model_width_)) {
+          return cc.Fail(
+              "OnnxDetect: GpuBuffer tensor HxW does not match model input HxW");
+        }
+        dst_h = th;
+        dst_w = tw;
+        const size_t elem_size = is_u8 ? sizeof(uint8_t) : sizeof(float);
+        const size_t tensor_bytes =
+            static_cast<size_t>(tc) * static_cast<size_t>(th) *
+            static_cast<size_t>(tw) * elem_size;
+        if (gpu_map->byte_size() < tensor_bytes) {
+          return cc.Fail("OnnxDetect: mapped GpuBuffer smaller than tensor shape");
+        }
+        if (fail_on_corrupt_frame_ &&
+            IsAllZeroTensor(gpu_map->data(), static_cast<size_t>(tc) * th * tw,
+                            is_u8)) {
+          return cc.Fail("OnnxDetect: corrupt all-zero GPU tensor rejected");
+        }
+        input_shape = tensor_nhwc ? std::vector<int64_t>{1, th, tw, 3}
+                                  : std::vector<int64_t>{1, 3, th, tw};
+        const ONNXTensorElementDataType ort_type =
+            is_u8 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
+                  : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+        if (!detail::CheckOrt(
+                api_,
+                api_->CreateTensorWithDataAsOrtValue(
+                    mem_info_, const_cast<void*>(gpu_map->data()), tensor_bytes,
+                    input_shape.data(), input_shape.size(), ort_type,
+                    &input_value),
+                &err)) {
+          return cc.Fail(
+              ("OnnxDetect: CreateTensor(gpu zero-copy) failed: " + err)
+                  .c_str());
+        }
+        input_source = "gpu_tensor_zero_copy";
+        cc.CounterAdd("onnx.gpu_tensor_zero_copy", 1);
       } else {
-        input_shape = {1, 3, dst_h, dst_w};
-        PrepareU8Nchw(buf, src_h, src_w, dst_h, dst_w, &u8_tensor);
+        const bool is_rgb8 = (gpu->format == LMFLOW_GPU_FORMAT_RGB8);
+        const bool is_rgba8 = (gpu->format == LMFLOW_GPU_FORMAT_RGBA8);
+        const bool is_bgr8 = (gpu->format == LMFLOW_GPU_FORMAT_BGR8);
+        const bool is_bgra8 = (gpu->format == LMFLOW_GPU_FORMAT_BGRA8);
+        if (!is_rgb8 && !is_rgba8 && !is_bgr8 && !is_bgra8) {
+          return cc.Fail(
+              "OnnxDetect: unsupported GpuBuffer image format (expected TENSOR, "
+              "RGB8, RGBA8, BGR8, or BGRA8; use VkToTensor/OclToTensor first)");
+        }
+        const int src_h = static_cast<int>(gpu->height);
+        const int src_w = static_cast<int>(gpu->width);
+        if (src_h < 4 || src_w < 4) {
+          return cc.Fail("OnnxDetect: GpuBuffer image H and W must be >= 4");
+        }
+        const int64_t bpp = (is_rgba8 || is_bgra8) ? 4 : 3;
+        const int64_t row_stride =
+            (gpu->plane_count > 0 && gpu->planes[0].stride > 0)
+                ? static_cast<int64_t>(gpu->planes[0].stride)
+                : static_cast<int64_t>(src_w) * bpp;
+        if (gpu_map->byte_size() <
+            static_cast<size_t>(row_stride) * static_cast<size_t>(src_h)) {
+          return cc.Fail("OnnxDetect: mapped GpuBuffer image truncated");
+        }
+        LMFlowBuffer view{};
+        view.data = const_cast<void*>(gpu_map->data());
+        view.ndim = 3;
+        view.dtype = LMFLOW_DTYPE_U8;
+        view.device = LMFLOW_DEVICE_CPU;
+        view.shape[0] = src_h;
+        view.shape[1] = src_w;
+        view.shape[2] = 3;
+        view.strides[0] = row_stride;
+        view.strides[1] = bpp;
+        view.strides[2] = 1;
+        if (is_bgr8 || is_bgra8) {
+          view.data = static_cast<uint8_t*>(view.data) + 2;
+          view.strides[2] = -1;
+        }
+        dst_w = model_width_ > 0 ? model_width_ : src_w;
+        dst_h = model_height_ > 0 ? model_height_ : src_h;
+        if (fail_on_corrupt_frame_ && IsAllZeroFrame(view, src_h, src_w)) {
+          return cc.Fail("OnnxDetect: corrupt all-zero GPU image rejected");
+        }
+        if (input_is_uint8_) {
+          if (input_is_nhwc_) {
+            input_shape = {1, dst_h, dst_w, 3};
+            PrepareU8Nhwc(view, src_h, src_w, dst_h, dst_w, &u8_tensor);
+          } else {
+            input_shape = {1, 3, dst_h, dst_w};
+            PrepareU8Nchw(view, src_h, src_w, dst_h, dst_w, &u8_tensor);
+          }
+          if (!detail::CheckOrt(
+                  api_,
+                  api_->CreateTensorWithDataAsOrtValue(
+                      mem_info_, u8_tensor.data(),
+                      u8_tensor.size() * sizeof(uint8_t), input_shape.data(),
+                      input_shape.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+                      &input_value),
+                  &err)) {
+            return cc.Fail(("OnnxDetect: CreateTensor(u8) failed: " + err).c_str());
+          }
+        } else {
+          if (input_is_nhwc_) {
+            input_shape = {1, dst_h, dst_w, 3};
+            PrepareF32Nhwc(view, src_h, src_w, dst_h, dst_w, &f32_tensor);
+          } else {
+            input_shape = {1, 3, dst_h, dst_w};
+            PrepareF32Nchw(view, src_h, src_w, dst_h, dst_w, &f32_tensor);
+          }
+          if (!detail::CheckOrt(
+                  api_,
+                  api_->CreateTensorWithDataAsOrtValue(
+                      mem_info_, f32_tensor.data(),
+                      f32_tensor.size() * sizeof(float), input_shape.data(),
+                      input_shape.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                      &input_value),
+                  &err)) {
+            return cc.Fail(("OnnxDetect: CreateTensor(f32) failed: " + err).c_str());
+          }
+        }
+        input_source = "gpu_image_mapped";
+        cc.CounterAdd("onnx.gpu_image_mapped", 1);
       }
-      if (!detail::CheckOrt(
-              api_,
-              api_->CreateTensorWithDataAsOrtValue(
-                  mem_info_, u8_tensor.data(), u8_tensor.size() * sizeof(uint8_t),
-                  input_shape.data(), input_shape.size(),
-                  ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, &input_value),
-              &err)) {
-        return cc.Fail(("OnnxDetect: CreateTensor(u8) failed: " + err).c_str());
+    } else
+#endif  // LMFLOW_ONNX_HAS_GPU_BUFFER
+    {
+      LMFlowBuffer buf{};
+      if (!packet.AsBuffer(&buf)) {
+        return cc.Fail("OnnxDetect: input 0 must be a BUFFER (Mat) or GpuBuffer packet");
       }
-    } else {
-      if (input_is_nhwc_) {
-        input_shape = {1, dst_h, dst_w, 3};
-        PrepareF32Nhwc(buf, src_h, src_w, dst_h, dst_w, &f32_tensor);
+      if (buf.device != LMFLOW_DEVICE_CPU) {
+        return cc.Fail("OnnxDetect: CPU Mat buffer required");
+      }
+      if (buf.ndim != 3 || buf.shape[0] < 4 || buf.shape[1] < 4 || buf.shape[2] != 3) {
+        return cc.Fail("OnnxDetect: expected 3D HxWx3 image Mat with H>=4, W>=4");
+      }
+      if (buf.dtype != LMFLOW_DTYPE_U8 && buf.dtype != LMFLOW_DTYPE_F32) {
+        return cc.Fail("OnnxDetect: expected U8 or F32 image Mat");
+      }
+      if (!buf.data) {
+        return cc.Fail("OnnxDetect: buffer data pointer is null");
+      }
+
+      const int src_h = static_cast<int>(buf.shape[0]);
+      const int src_w = static_cast<int>(buf.shape[1]);
+      dst_w = model_width_ > 0 ? model_width_ : src_w;
+      dst_h = model_height_ > 0 ? model_height_ : src_h;
+
+      if (fail_on_corrupt_frame_ && IsAllZeroFrame(buf, src_h, src_w)) {
+        return cc.Fail("OnnxDetect: corrupt all-zero dropout frame rejected");
+      }
+
+      if (input_is_uint8_) {
+        if (input_is_nhwc_) {
+          input_shape = {1, dst_h, dst_w, 3};
+          PrepareU8Nhwc(buf, src_h, src_w, dst_h, dst_w, &u8_tensor);
+        } else {
+          input_shape = {1, 3, dst_h, dst_w};
+          PrepareU8Nchw(buf, src_h, src_w, dst_h, dst_w, &u8_tensor);
+        }
+        if (!detail::CheckOrt(
+                api_,
+                api_->CreateTensorWithDataAsOrtValue(
+                    mem_info_, u8_tensor.data(), u8_tensor.size() * sizeof(uint8_t),
+                    input_shape.data(), input_shape.size(),
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, &input_value),
+                &err)) {
+          return cc.Fail(("OnnxDetect: CreateTensor(u8) failed: " + err).c_str());
+        }
       } else {
-        input_shape = {1, 3, dst_h, dst_w};
-        PrepareF32Nchw(buf, src_h, src_w, dst_h, dst_w, &f32_tensor);
-      }
-      if (!detail::CheckOrt(
-              api_,
-              api_->CreateTensorWithDataAsOrtValue(
-                  mem_info_, f32_tensor.data(), f32_tensor.size() * sizeof(float),
-                  input_shape.data(), input_shape.size(),
-                  ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &input_value),
-              &err)) {
-        return cc.Fail(("OnnxDetect: CreateTensor(f32) failed: " + err).c_str());
+        if (input_is_nhwc_) {
+          input_shape = {1, dst_h, dst_w, 3};
+          PrepareF32Nhwc(buf, src_h, src_w, dst_h, dst_w, &f32_tensor);
+        } else {
+          input_shape = {1, 3, dst_h, dst_w};
+          PrepareF32Nchw(buf, src_h, src_w, dst_h, dst_w, &f32_tensor);
+        }
+        if (!detail::CheckOrt(
+                api_,
+                api_->CreateTensorWithDataAsOrtValue(
+                    mem_info_, f32_tensor.data(), f32_tensor.size() * sizeof(float),
+                    input_shape.data(), input_shape.size(),
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &input_value),
+                &err)) {
+          return cc.Fail(("OnnxDetect: CreateTensor(f32) failed: " + err).c_str());
+        }
       }
     }
 
@@ -393,7 +617,8 @@ class OnnxDetect : public lmflow::Kernel {
         packet.SetMetadata("category", top_category.c_str()) != LMFLOW_OK ||
         packet.SetMetadata("num_detections", static_cast<int64_t>(detections.size())) != LMFLOW_OK ||
         packet.SetMetadata("inference_ms", infer_ms) != LMFLOW_OK ||
-        packet.SetMetadata("detections_json", det_json.c_str()) != LMFLOW_OK) {
+        packet.SetMetadata("detections_json", det_json.c_str()) != LMFLOW_OK ||
+        packet.SetMetadata("input_source", input_source) != LMFLOW_OK) {
       return cc.Fail("OnnxDetect: failed to attach detection metadata");
     }
 
@@ -538,6 +763,23 @@ class OnnxDetect : public lmflow::Kernel {
       } else {
         output_format_ = OutputFormat::kAuto;  // resolved dynamically from output tensor rank/shape
       }
+    }
+    return true;
+  }
+
+  static bool IsAllZeroTensor(const void* data, size_t count, bool is_u8) {
+    if (!data || count == 0) return true;
+    const size_t step = std::max<size_t>(1, count / 256);
+    if (is_u8) {
+      const auto* p = static_cast<const uint8_t*>(data);
+      for (size_t i = 0; i < count; i += step) {
+        if (p[i] != 0) return false;
+      }
+      return true;
+    }
+    const auto* p = static_cast<const float*>(data);
+    for (size_t i = 0; i < count; i += step) {
+      if (p[i] != 0.0f) return false;
     }
     return true;
   }
