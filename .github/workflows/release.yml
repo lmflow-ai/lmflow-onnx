@@ -12,14 +12,14 @@ on:
       lmflow_tag:
         description: "LMFlow native SDK release tag to build against"
         required: false
-        default: "v0.7.0"
+        default: "v0.9.0"
 
 permissions:
   contents: write
 
 env:
   LMFLOW_REPO: lmflow-ai/lmflow
-  LMFLOW_TAG: ${{ github.event.inputs.lmflow_tag || 'v0.7.0' }}
+  LMFLOW_TAG: ${{ github.event.inputs.lmflow_tag || 'v0.9.0' }}
   ORT_VERSION: "1.20.1"
 
 jobs:
@@ -34,6 +34,11 @@ jobs:
             os: ubuntu-24.04
             ort_url: https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-linux-x64-1.20.1.tgz
             ort_dir: onnxruntime-linux-x64-1.20.1
+            plugin_file: liblmflow_onnx.so
+          - target: linux-aarch64
+            os: ubuntu-24.04-arm
+            ort_url: https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-linux-aarch64-1.20.1.tgz
+            ort_dir: onnxruntime-linux-aarch64-1.20.1
             plugin_file: liblmflow_onnx.so
           - target: macos-arm64
             os: macos-15
