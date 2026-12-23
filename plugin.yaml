@@ -1,5 +1,5 @@
 name: lmflow-onnx
-version: 0.6.0
+version: 0.7.0
 abi:
   core: 6
   plugin: 3
