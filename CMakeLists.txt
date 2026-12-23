@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(lmflow_onnx VERSION 0.7.0 LANGUAGES CXX)
+project(lmflow_onnx VERSION 0.7.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -44,11 +44,22 @@ target_include_directories(lmflow_onnx PRIVATE
   "${ONNXRUNTIME_INCLUDE_DIR}"
 )
 target_link_libraries(lmflow_onnx PRIVATE "${ONNXRUNTIME_LIBRARY}")
+if(MSVC)
+  target_compile_definitions(lmflow_onnx PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+endif()
 if(UNIX)
   set_target_properties(lmflow_onnx PROPERTIES
     BUILD_RPATH "${ONNXRUNTIME_LIB_DIR}"
     INSTALL_RPATH "${ONNXRUNTIME_LIB_DIR}"
   )
+elseif(WIN32)
+  file(GLOB _ort_runtime_dlls "${ONNXRUNTIME_LIB_DIR}/*.dll")
+  if(_ort_runtime_dlls)
+    add_custom_command(TARGET lmflow_onnx POST_BUILD
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${_ort_runtime_dlls} "$<TARGET_FILE_DIR:lmflow_onnx>"
+      COMMENT "Copying ONNX Runtime DLLs next to lmflow_onnx plugin"
+    )
+  endif()
 endif()
 
 include(CTest)
@@ -74,8 +85,19 @@ if(BUILD_TESTING)
     "${ONNXRUNTIME_INCLUDE_DIR}"
   )
   target_link_libraries(onnx_plugin_test PRIVATE lmflow::core_static "${ONNXRUNTIME_LIBRARY}")
+  if(MSVC)
+    target_compile_definitions(onnx_plugin_test PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  endif()
   if(UNIX)
     set_target_properties(onnx_plugin_test PROPERTIES BUILD_RPATH "${ONNXRUNTIME_LIB_DIR}")
+  elseif(WIN32)
+    file(GLOB _ort_test_runtime_dlls "${ONNXRUNTIME_LIB_DIR}/*.dll")
+    if(_ort_test_runtime_dlls)
+      add_custom_command(TARGET onnx_plugin_test POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${_ort_test_runtime_dlls} "$<TARGET_FILE_DIR:onnx_plugin_test>"
+        COMMENT "Copying ONNX Runtime DLLs next to onnx_plugin_test"
+      )
+    endif()
   endif()
   add_dependencies(onnx_plugin_test lmflow_onnx_test_assets)
   add_test(NAME onnx_plugin_test COMMAND onnx_plugin_test "${_demo_model}")
