@@ -37,14 +37,31 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ runner.arch }}-numpy-pillow-v1
+          restore-keys: |
+            pip-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Python dependencies for asset generator & benchmark
         run: python3 -m pip install --upgrade numpy pillow
 
+      - name: Cache ONNX Runtime C/C++ SDK (v1.20.1)
+        id: cache-ort
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ort/${{ matrix.ort_dir }}
+          key: ort-${{ matrix.sdk_suffix }}-1.20.1
+
       - name: Download ONNX Runtime C/C++ SDK (v1.20.1)
+        if: steps.cache-ort.outputs.cache-hit != 'true'
         run: |
           mkdir -p /tmp/ort
-          curl -fL "${{ matrix.ort_url }}" -o /tmp/ort/ort.tgz
+          curl -fL --retry 5 --retry-delay 3 "${{ matrix.ort_url }}" -o /tmp/ort/ort.tgz
           tar -xzf /tmp/ort/ort.tgz -C /tmp/ort
+          rm -f /tmp/ort/ort.tgz
 
       - name: Resolve LMFlow native SDK (prebuilt release archive or main fallback)
         env:

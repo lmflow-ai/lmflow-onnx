@@ -57,21 +57,46 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y patchelf
 
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ runner.arch }}-numpy-pillow-v1
+          restore-keys: |
+            pip-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Python test dependencies
         run: python3 -m pip install --upgrade numpy pillow
 
+      - name: Cache ONNX Runtime C/C++ SDK (v${{ env.ORT_VERSION }})
+        id: cache-ort
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ort/${{ matrix.ort_dir }}
+          key: ort-${{ matrix.target }}-${{ env.ORT_VERSION }}
+
       - name: Download ONNX Runtime C/C++ SDK (v${{ env.ORT_VERSION }})
+        if: steps.cache-ort.outputs.cache-hit != 'true'
         run: |
           mkdir -p /tmp/ort
-          curl -fsSL "${{ matrix.ort_url }}" -o /tmp/ort/ort.tgz
+          curl -fsSL --retry 5 --retry-delay 3 "${{ matrix.ort_url }}" -o /tmp/ort/ort.tgz
           tar -xzf /tmp/ort/ort.tgz -C /tmp/ort
+          rm -f /tmp/ort/ort.tgz
+
+      - name: Cache prebuilt LMFlow SDK (${{ env.LMFLOW_TAG }})
+        id: cache-lmflow-sdk
+        uses: actions/cache@v4
+        with:
+          path: /tmp/lmflow-sdk
+          key: lmflow-sdk-${{ matrix.target }}-${{ env.LMFLOW_TAG }}
 
       - name: Download prebuilt LMFlow SDK (${{ env.LMFLOW_TAG }})
+        if: steps.cache-lmflow-sdk.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           ASSET="lmflow-${LMFLOW_TAG}-${{ matrix.target }}.tar.gz"
           mkdir -p /tmp/lmflow-sdk
-          curl -fsSL "https://github.com/${LMFLOW_REPO}/releases/download/${LMFLOW_TAG}/${ASSET}" \
+          curl -fsSL --retry 5 --retry-delay 3 "https://github.com/${LMFLOW_REPO}/releases/download/${LMFLOW_TAG}/${ASSET}" \
             | tar -xz -C /tmp/lmflow-sdk --strip-components=1
           /tmp/lmflow-sdk/bin/lmflow --version
 
