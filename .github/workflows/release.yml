@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.6.0)"
+        description: "Release tag to build and publish (e.g. v0.7.1)"
         required: true
       lmflow_tag:
         description: "LMFlow native SDK release tag to build against"
@@ -128,22 +128,169 @@ jobs:
             --extra-dep-doc "${ORT_ROOT}/ThirdPartyNotices.txt" \
             --kernels "OnnxDetect,OnnxDrawBoxes,OnnxJsonSink" \
             --out-dir dist
-          # Remove /tmp/ort BEFORE verifying unpacked bundle so any dangling rpath/install_name fails immediately.
-          rm -rf /tmp/ort build
+          # Hide /tmp/ort BEFORE verifying unpacked bundle so any dangling rpath/install_name fails immediately.
+          mv /tmp/ort /tmp/ort.hidden
+          rm -rf build
           ARCHIVE=$(ls -1 dist/*.tar.gz | head -n 1)
           python3 scripts/package_plugin.py \
             --verify-archive "$ARCHIVE" \
             --verify-cli "/tmp/lmflow-sdk/bin/lmflow" \
             --kernels "OnnxDetect,OnnxDrawBoxes,OnnxJsonSink"
+          mv /tmp/ort.hidden /tmp/ort
 
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
           path: dist/*.tar.gz
 
+  build-windows-x86_64:
+    name: package · windows-x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/pip/Cache
+          key: pip-Windows-x64-numpy-pillow-v1
+          restore-keys: |
+            pip-Windows-x64-
+
+      - name: Install Python test dependencies
+        shell: pwsh
+        run: python -m pip install --upgrade numpy pillow
+
+      - name: Cache ONNX Runtime C/C++ SDK (v${{ env.ORT_VERSION }})
+        id: cache-ort
+        uses: actions/cache@v4
+        with:
+          path: .cache/ort/onnxruntime-win-x64-1.20.1
+          key: ort-windows-x86_64-${{ env.ORT_VERSION }}
+
+      - name: Download ONNX Runtime C/C++ SDK (v${{ env.ORT_VERSION }})
+        if: steps.cache-ort.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path .cache/ort | Out-Null
+          curl.exe -fsSL --retry 5 --retry-delay 3 `
+            "https://github.com/microsoft/onnxruntime/releases/download/v${env:ORT_VERSION}/onnxruntime-win-x64-${env:ORT_VERSION}.zip" `
+            -o .cache/ort/ort.zip
+          Expand-Archive -Path .cache/ort/ort.zip -DestinationPath .cache/ort -Force
+          Remove-Item -Force .cache/ort/ort.zip
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache LMFlow Windows SDK (${{ env.LMFLOW_TAG }})
+        id: cache-lmflow-sdk
+        uses: actions/cache@v4
+        with:
+          path: .cache/lmflow-sdk
+          key: lmflow-sdk-windows-x86_64-${{ env.LMFLOW_TAG }}
+
+      - name: Install Rust toolchain (if building LMFlow SDK from source)
+        if: steps.cache-lmflow-sdk.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Acquire LMFlow Windows SDK (${{ env.LMFLOW_TAG }})
+        if: steps.cache-lmflow-sdk.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          SDK_REPO: ${{ env.LMFLOW_REPO }}
+          SDK_TAG: ${{ env.LMFLOW_TAG }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path .cache/lmflow-sdk | Out-Null
+          $asset = "lmflow-$env:SDK_TAG-windows-x86_64.zip"
+          $url = "https://github.com/$env:SDK_REPO/releases/download/$env:SDK_TAG/$asset"
+          Write-Host "Checking prebuilt Windows SDK at $url ..."
+          $PSNativeCommandUseErrorActionPreference = $false
+          & curl.exe -fsSL --retry 3 --retry-delay 2 -o .cache/lmflow-sdk.zip $url 2>$null
+          if ($LASTEXITCODE -eq 0 -and (Test-Path .cache/lmflow-sdk.zip)) {
+            $PSNativeCommandUseErrorActionPreference = $true
+            Expand-Archive -Path .cache/lmflow-sdk.zip -DestinationPath .cache/lmflow-sdk-extract -Force
+            $top = Get-ChildItem .cache/lmflow-sdk-extract -Directory | Select-Object -First 1
+            if ($top) {
+              Copy-Item -Path "$($top.FullName)\*" -Destination .cache/lmflow-sdk -Recurse -Force
+            } else {
+              Copy-Item -Path ".cache/lmflow-sdk-extract\*" -Destination .cache/lmflow-sdk -Recurse -Force
+            }
+            Remove-Item -Recurse -Force .cache/lmflow-sdk.zip, .cache/lmflow-sdk-extract
+          } else {
+            Write-Host "Prebuilt Windows SDK not yet published for $env:SDK_TAG; building from tag source..."
+            Remove-Item -Force -ErrorAction SilentlyContinue .cache/lmflow-sdk.zip
+            $PSNativeCommandUseErrorActionPreference = $true
+            git clone --depth 1 --branch $env:SDK_TAG "https://github.com/$env:SDK_REPO.git" .cache/lmflow-src
+            cmake -S .cache/lmflow-src -B .cache/lmflow-build -A x64 `
+              -DLMFLOW_BUILD_TESTS=OFF `
+              -DLMFLOW_BUILD_CLI=ON `
+              -DLMFLOW_BUILD_FFMPEG_PLUGINS=OFF `
+              -DLMFLOW_BUILD_SHARED_LIBS=ON
+            cmake --build .cache/lmflow-build --config Release --parallel
+            cmake --install .cache/lmflow-build --config Release --prefix "$PWD\.cache\lmflow-sdk"
+            Remove-Item -Recurse -Force .cache/lmflow-src, .cache/lmflow-build
+          }
+          $PSNativeCommandUseErrorActionPreference = $true
+          & .cache/lmflow-sdk/bin/lmflow.exe --version
+
+      - name: Configure, build, and test lmflow-onnx
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $pyExe = (Get-Command python).Source
+          cmake -S . -B build -A x64 `
+            -DCMAKE_PREFIX_PATH="$PWD\.cache\lmflow-sdk" `
+            -DONNXRUNTIME_ROOT="$PWD\.cache\ort\onnxruntime-win-x64-${env:ORT_VERSION}" `
+            -DPython3_EXECUTABLE="$pyExe"
+          cmake --build build --config Release --parallel
+          ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package relocatable plugin bundle and verify without ORT build tree
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ortRoot = "$PWD\.cache\ort\onnxruntime-win-x64-${env:ORT_VERSION}"
+          python scripts/package_plugin.py `
+            --kind shared_plugin `
+            --name lmflow-onnx `
+            --repo lmflow-ai/lmflow-onnx `
+            --tag "$env:RELEASE_TAG" `
+            --target windows-x86_64 `
+            --plugin-binary "build/Release/lmflow_onnx.dll" `
+            --search-dir "$ortRoot/lib" `
+            --extra-dep-doc "$ortRoot/LICENSE" `
+            --extra-dep-doc "$ortRoot/ThirdPartyNotices.txt" `
+            --kernels "OnnxDetect,OnnxDrawBoxes,OnnxJsonSink" `
+            --out-dir dist
+          Move-Item .cache/ort .cache/ort.hidden
+          Remove-Item -Recurse -Force build
+          $archive = (Get-ChildItem dist/*.zip | Select-Object -First 1).FullName
+          python scripts/package_plugin.py `
+            --verify-archive "$archive" `
+            --verify-cli "$PWD\.cache\lmflow-sdk\bin\lmflow.exe" `
+            --kernels "OnnxDetect,OnnxDrawBoxes,OnnxJsonSink"
+          Move-Item .cache/ort.hidden .cache/ort
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-x86_64
+          path: dist/*.zip
+
   publish:
     name: publish GitHub Release & SHA256SUMS.txt
-    needs: [build]
+    needs: [build, build-windows-x86_64]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -158,15 +305,17 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          LC_ALL=C sha256sum $(ls -1 *.tar.gz | sort) > SHA256SUMS.txt
+          shopt -s nullglob
+          ASSETS=( *.tar.gz *.zip )
+          LC_ALL=C sha256sum $(printf '%s\n' "${ASSETS[@]}" | sort) > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
           if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --clobber *.tar.gz SHA256SUMS.txt
+            gh release upload "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --clobber "${ASSETS[@]}" SHA256SUMS.txt
           else
             gh release create "${RELEASE_TAG}" \
               --repo "${GITHUB_REPOSITORY}" \
               --title "lmflow-onnx ${RELEASE_TAG}" \
-              --notes "Prebuilt Plugin ABI v3 / Core ABI v6 bundles for `lmflow-onnx` (ONNX Runtime ${ORT_VERSION}). Verified relocatable against LMFlow ${LMFLOW_TAG}." \
-              *.tar.gz SHA256SUMS.txt
+              --notes "Prebuilt Plugin ABI v3 / Core ABI v6 bundles for lmflow-onnx (ONNX Runtime ${ORT_VERSION}; linux-x86_64, linux-aarch64, macos-arm64, windows-x86_64). Verified relocatable against LMFlow ${LMFLOW_TAG}." \
+              "${ASSETS[@]}" SHA256SUMS.txt
           fi

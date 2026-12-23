@@ -152,7 +152,7 @@ void TestDrawBoxesAndJsonSink(const std::filesystem::path& tmp_dir) {
   const std::filesystem::path jsonl = tmp_dir / "sink_test.jsonl";
   lmflow::KernelRunner sink("OnnxJsonSink", 1, 0);
   const std::string sopts =
-      std::string(R"({"branch":"high_conf","output_path":")") + jsonl.string() + R"("})";
+      std::string(R"({"branch":"high_conf","output_path":")") + jsonl.generic_string() + R"("})";
   CHECK(sink.set_options_json(sopts.c_str()).ok());
   CHECK(sink.initialize().ok());
   CHECK(sink.begin_run().ok());
@@ -254,7 +254,7 @@ void TestGpuBufferZeroCopyInference(const std::string& model_path,
   lmflow::KernelRunner sink("OnnxJsonSink", 1, 0);
   const std::string sopts =
       std::string(R"({"branch":"gpu_zero_copy","output_path":")") +
-      gpu_jsonl.string() + R"("})";
+      gpu_jsonl.generic_string() + R"("})";
   CHECK(sink.set_options_json(sopts.c_str()).ok());
   CHECK(sink.initialize().ok());
   CHECK(sink.begin_run().ok());
@@ -317,7 +317,7 @@ int main(int argc, char** argv) {
     std::cerr << "usage: onnx_plugin_test <path-to-tiny_vision_detector.onnx>\n";
     return 2;
   }
-  const std::string model_path = argv[1];
+  const std::string model_path = std::filesystem::path(argv[1]).generic_string();
   TestDetectLifecycleAndConfidenceTiers(model_path);
   TestDrawBoxesAndJsonSink(std::filesystem::path(model_path).parent_path());
 #if LMFLOW_ONNX_HAS_GPU_BUFFER

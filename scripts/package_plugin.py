@@ -2,13 +2,23 @@
 """Package a relocatable LMFlow Plugin ABI v3 release archive and verify it.
 
 Produces:
-  <out-dir>/<archive-stem>.tar.gz
+  <out-dir>/<archive-stem>.tar.gz  (Unix targets)
+  <out-dir>/<archive-stem>.zip     (Windows targets)
 
-Archive internal layout (shared_plugin):
+Archive internal layout (shared_plugin, Unix):
   <archive-stem>/
     <liblmflow_*.so | liblmflow_*.dylib>
     deps/                # private non-system runtime shared libs (when present)
     plugin.json          # self-describing bundle metadata
+    LICENSE
+    README.md
+
+Archive internal layout (shared_plugin, Windows):
+  <archive-stem>/
+    <lmflow_*.dll>
+    <*.dll>              # private runtime DLLs alongside entrypoint (LoadLibraryExW DLL_LOAD_DIR)
+    deps/                # optional third-party license/notice docs
+    plugin.json
     LICENSE
     README.md
 
@@ -32,6 +42,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 from collections import deque
 from pathlib import Path
 
@@ -277,12 +288,44 @@ def bundle_macos(plugin_src: Path, plugin_dst: Path, deps_dir: Path, search_dirs
     return sorted(copied.keys())
 
 
+def bundle_windows(plugin_dst: Path, bundle_dir: Path, search_dirs: list[Path]) -> list[str]:
+    """Copy non-system runtime DLLs from --search-dir into bundle_dir next to <plugin>.dll.
+
+    LMFlow loads Windows plugins with LoadLibraryExW(LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS), so private dependency DLLs must live next to the
+    plugin DLL at bundle root rather than under deps/.
+    """
+    copied: dict[str, Path] = {}
+    plugin_lower = plugin_dst.name.lower()
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for item in sorted(d.iterdir()):
+            if not item.is_file():
+                continue
+            name_lower = item.name.lower()
+            if not name_lower.endswith(".dll") or name_lower == plugin_lower:
+                continue
+            if item.name in copied:
+                continue
+            dst = bundle_dir / item.name
+            shutil.copy2(item.resolve(), dst)
+            copied[item.name] = dst
+    return sorted(copied.keys())
+
+
 def verify_shared_archive(archive: Path, cli_path: Path, expected_kernels: list[str]) -> None:
     with tempfile.TemporaryDirectory(prefix="lmflow-verify-") as tmp:
         tmp_path = Path(tmp)
-        with tarfile.open(archive, "r:gz") as tf:
-            tf.extractall(tmp_path)
-        roots = [p for p in tmp_path.iterdir() if p.is_dir()]
+        unpack_dir = tmp_path / "unpacked"
+        unpack_dir.mkdir()
+        if archive.suffix.lower() == ".zip":
+            with zipfile.ZipFile(archive, "r") as zf:
+                zf.extractall(unpack_dir)
+        else:
+            with tarfile.open(archive, "r:gz") as tf:
+                tf.extractall(unpack_dir)
+        roots = [p for p in unpack_dir.iterdir() if p.is_dir()]
         if len(roots) != 1:
             raise RuntimeError(f"expected single top-level directory in archive, got {roots}")
         bundle_root = roots[0]
@@ -295,11 +338,12 @@ def verify_shared_archive(archive: Path, cli_path: Path, expected_kernels: list[
             raise RuntimeError(f"missing entrypoint {entrypoint}")
 
         # Clean environment: strip LD_LIBRARY_PATH / DYLD_LIBRARY_PATH to prove relocatability.
-        env = {
+        base_env = {
             k: v
             for k, v in os.environ.items()
-            if k not in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH")
+            if k not in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "LMFLOW_KERNEL_PATH", "LMFLOW_PLUGIN_HOME")
         }
+        env = dict(base_env)
         env["LMFLOW_KERNEL_PATH"] = str(bundle_root)
         out = run([str(cli_path), "kernels", "--json", "--contracts"], env=env)
         data = json.loads(out)
@@ -313,18 +357,24 @@ def verify_shared_archive(archive: Path, cli_path: Path, expected_kernels: list[
             status = by_name[name].get("contract", {}).get("status")
             if status != "declared":
                 raise RuntimeError(f"kernel {name!r} contract status is {status!r}, expected 'declared'")
-        print(f"Verified relocatable archive {archive.name}: kernels={expected_kernels} OK")
+
+        # End-to-end plugin store verification: install + verify into isolated LMFLOW_PLUGIN_HOME.
+        store_env = dict(base_env)
+        store_env["LMFLOW_PLUGIN_HOME"] = str(tmp_path / "plugin-home")
+        run([str(cli_path), "plugin", "install", str(archive.resolve())], env=store_env)
+        run([str(cli_path), "plugin", "verify", meta["name"]], env=store_env)
+        print(f"Verified relocatable archive {archive.name}: kernels={expected_kernels} + plugin install/verify OK")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--verify-archive", type=Path, help="Only verify an existing packaged .tar.gz archive")
+    ap.add_argument("--verify-archive", type=Path, help="Only verify an existing packaged .tar.gz/.zip archive")
     ap.add_argument("--kind", choices=["shared_plugin", "static_lib"])
     ap.add_argument("--name", help="Package name, e.g. lmflow-onnx")
     ap.add_argument("--repo", help="GitHub repo, e.g. lmflow-ai/lmflow-onnx")
     ap.add_argument("--tag", help="Release tag, e.g. v0.6.0")
-    ap.add_argument("--target", help="Target triple/slug, e.g. linux-x86_64")
-    ap.add_argument("--plugin-binary", type=Path, help="Built plugin .so/.dylib (for shared_plugin)")
+    ap.add_argument("--target", help="Target triple/slug, e.g. linux-x86_64 or windows-x86_64")
+    ap.add_argument("--plugin-binary", type=Path, help="Built plugin .so/.dylib/.dll (for shared_plugin)")
     ap.add_argument("--static-lib", type=Path, action="append", default=[], help="Static .a archives (for static_lib)")
     ap.add_argument("--include-dir", type=Path, help="Optional public include directory (for static_lib)")
     ap.add_argument("--search-dir", type=Path, action="append", default=[], help="Extra dep library search dir")
@@ -347,10 +397,12 @@ def main() -> int:
     version = args.tag.lstrip("v")
     stem = f"{args.name}-{args.tag}-{args.target}"
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    archive_path = args.out_dir / f"{stem}.tar.gz"
+    is_windows_target = args.target.startswith("windows-")
+    archive_path = args.out_dir / (f"{stem}.zip" if is_windows_target else f"{stem}.tar.gz")
 
     with tempfile.TemporaryDirectory(prefix="lmflow-stage-") as stage_tmp:
-        bundle_dir = Path(stage_tmp) / stem
+        stage_root = Path(stage_tmp)
+        bundle_dir = stage_root / stem
         bundle_dir.mkdir(parents=True)
 
         bundled_deps: list[str] = []
@@ -369,13 +421,16 @@ def main() -> int:
                 bundled_deps = bundle_linux(plugin_dst, deps_dir, args.search_dir)
             elif args.target.startswith("macos-"):
                 bundled_deps = bundle_macos(args.plugin_binary, plugin_dst, deps_dir, args.search_dir)
+            elif is_windows_target:
+                bundled_deps = bundle_windows(plugin_dst, bundle_dir, args.search_dir)
             else:
                 raise RuntimeError(f"unsupported shared_plugin target: {args.target}")
 
-            if deps_dir.exists():
-                for doc in args.extra_dep_doc:
-                    if doc.is_file():
-                        shutil.copy2(doc, deps_dir / doc.name)
+            existing_docs = [doc for doc in args.extra_dep_doc if doc.is_file()]
+            if existing_docs:
+                deps_dir.mkdir(parents=True, exist_ok=True)
+                for doc in existing_docs:
+                    shutil.copy2(doc, deps_dir / doc.name)
         else:
             lib_dir = bundle_dir / "lib"
             lib_dir.mkdir(parents=True)
@@ -410,8 +465,14 @@ def main() -> int:
         }
         (bundle_dir / "plugin.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
-        with tarfile.open(archive_path, "w:gz") as tf:
-            tf.add(bundle_dir, arcname=stem)
+        if is_windows_target:
+            with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                for p in sorted(bundle_dir.rglob("*")):
+                    if p.is_file():
+                        zf.write(p, p.relative_to(stage_root).as_posix())
+        else:
+            with tarfile.open(archive_path, "w:gz") as tf:
+                tf.add(bundle_dir, arcname=stem)
 
     print(f"Packaged {archive_path} (bundled_deps={bundled_deps})")
 
