@@ -7,7 +7,7 @@
 
 Flagship out-of-tree **ONNX Runtime** vision inference plugin and end-to-end benchmark suite for [LMFlow](https://github.com/lmflow-ai/lmflow).
 
-Built strictly against the public **LMFlow CMake SDK** (`find_package(lmflow CONFIG REQUIRED)` + `lmflow_add_plugin()`), **Core ABI v6**, and **Plugin ABI v3** — zero LMFlow internal headers, zero Bazel, one compiled plugin binary that runs identically in **both** the native `lmflow` CLI and Python via `lmflow.load_plugin()`.
+Built strictly against the public **LMFlow CMake SDK** (`find_package(lmflow CONFIG REQUIRED)` + `lmflow_add_plugin()`), **Core ABI v6**, and **Plugin ABI v3** — zero LMFlow internal headers, one compiled plugin binary that runs identically in **both** the native `lmflow` CLI and Python via `lmflow.load_plugin()`.
 
 ## What This Repo Demonstrates
 
