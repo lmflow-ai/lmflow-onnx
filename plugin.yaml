@@ -1,24 +1,29 @@
+schema_version: 1
 name: lmflow-onnx
-version: 0.7.0
-abi:
-  core: 6
-  plugin: 3
-description: Out-of-tree ONNX Runtime real-time vision inference plugin for LMFlow
+version: 0.7.1
 license: Apache-2.0
+repository: https://github.com/lmflow-ai/lmflow-onnx
+description: Out-of-tree ONNX Runtime real-time vision inference plugin for LMFlow (Plugin ABI v3, LMFlowGpuBuffer zero-copy).
+abi:
+  core_abi_version: 6
+  plugin_abi_version: 3
+  min_lmflow_version: "0.5.1"
+library_target: lmflow_onnx
 kernels:
   - name: OnnxDetect
-    description: Runs ONNX Runtime inference on RGB uint8 Mats (SSD-MobileNetV1, YOLOv8, or grid-score models), attaches zero-copy metadata (confidence, num_detections, top_class, detections_json), and optionally rejects corrupt all-zero frames for on_error=skip isolation.
+    summary: Runs ONNX Runtime inference on CPU Buffer (RGB uint8 Mat) or cross-plugin LMFlowGpuBuffer (pre-normalized F32/U8 NCHW/NHWC tensor or RGB8/RGBA8 image), attaches zero-copy metadata (confidence, num_detections, top_class, detections_json), and optionally rejects corrupt all-zero frames for on_error=skip isolation.
     inputs:
-      image: Buffer
+      - { index: 0, name: image, type: any, optional: false }
     outputs:
-      detections: Buffer
+      - { index: 0, name: detections, type: any, optional: false }
   - name: OnnxDrawBoxes
-    description: Draws bounding boxes from detections_json packet metadata onto RGB uint8 Mats (zero external imaging dependencies).
+    summary: Draws bounding boxes from detections_json packet metadata onto RGB uint8 Mats (zero external imaging dependencies).
     inputs:
-      image: Buffer
+      - { index: 0, name: image, type: Buffer, optional: false }
     outputs:
-      annotated: Buffer
+      - { index: 0, name: annotated, type: Buffer, optional: false }
   - name: OnnxJsonSink
-    description: Writes per-frame JSONL records (timestamp, branch, confidence, num_detections, top_class) to disk and emits lmflow counters.
+    summary: Writes per-frame JSONL records (timestamp, branch, confidence, num_detections, top_class) to disk and emits lmflow counters.
     inputs:
-      input: Buffer
+      - { index: 0, name: input, type: any, optional: false }
+    outputs: []
