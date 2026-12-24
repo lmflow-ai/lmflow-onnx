@@ -1,5 +1,10 @@
 # lmflow-onnx
 
+[![Release](https://img.shields.io/github/v/release/lmflow-ai/lmflow-onnx?style=flat-square&color=14b8a6)](https://github.com/lmflow-ai/lmflow-onnx/releases)
+[![CI](https://github.com/lmflow-ai/lmflow-onnx/actions/workflows/ci.yml/badge.svg)](https://github.com/lmflow-ai/lmflow-onnx/actions/workflows/ci.yml)
+[![ABI](https://img.shields.io/badge/ABI-Core%20v6%20%C2%B7%20Plugin%20v3-0f172a?style=flat-square)](https://github.com/lmflow-ai/lmflow/blob/main/docs/kernel-plugins.md)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
+
 Flagship out-of-tree **ONNX Runtime** vision inference plugin and end-to-end benchmark suite for [LMFlow](https://github.com/lmflow-ai/lmflow).
 
 Built strictly against the public **LMFlow CMake SDK** (`find_package(lmflow CONFIG REQUIRED)` + `lmflow_add_plugin()`), **Core ABI v6**, and **Plugin ABI v3** — zero LMFlow internal headers, zero Bazel, one compiled plugin binary that runs identically in **both** the native `lmflow` CLI and Python via `lmflow.load_plugin()`.
@@ -41,14 +46,32 @@ flowchart LR
 
 ## Quick Start
 
-### 1. Prerequisites
+### Option 1 — Install prebuilt plugin (recommended, LMFlow v0.8.0+)
+
+Prebuilt relocatable Plugin ABI v3 bundles (SHA-256 verified) are published on [GitHub Releases](https://github.com/lmflow-ai/lmflow-onnx/releases) for **4 desktop & edge platforms**:
+
+| Target | Artifact | Format |
+| --- | --- | --- |
+| `linux-x86_64` | `lmflow-onnx-<tag>-linux-x86_64.tar.gz` | Shared plugin (`liblmflow_onnx.so`) |
+| `linux-aarch64` | `lmflow-onnx-<tag>-linux-aarch64.tar.gz` | Shared plugin (`liblmflow_onnx.so`) |
+| `macos-arm64` | `lmflow-onnx-<tag>-macos-arm64.tar.gz` | Shared plugin (`liblmflow_onnx.dylib`) |
+| `windows-x86_64` | `lmflow-onnx-<tag>-windows-x86_64.zip` | Shared plugin (`lmflow_onnx.dll`) |
+
+```bash
+lmflow plugin install lmflow-onnx
+lmflow kernels --json --contracts | grep OnnxDetect
+```
+
+### Option 2 — Build from source
+
+#### 1. Prerequisites
 
 - **LMFlow `v0.5.1+` native SDK** (prebuilt archive from [LMFlow Releases](https://github.com/lmflow-ai/lmflow/releases), or built with `LMFLOW_BUILD_CLI=ON`, exporting `lmflow::plugin`, `lmflow_add_plugin()`, and `lmflow::cli`).
 - **ONNX Runtime C/C++ SDK** (tested with v1.20.1, [GitHub Releases](https://github.com/microsoft/onnxruntime/releases/tag/v1.20.1)).
 - CMake >= 3.18, Ninja (or Make), C++17 compiler.
 - Optional for asset generation / Python prototype / benchmark: Python 3.8+, `numpy`, `pillow`.
 
-### 2. Build & Test the Out-of-Tree Plugin
+#### 2. Build & Test the Out-of-Tree Plugin
 
 ```bash
 cmake -S . -B build -G Ninja \
@@ -60,7 +83,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-### 3. Inspect Static Kernel Contracts
+#### 3. Inspect Static Kernel Contracts
 
 ```bash
 LMFLOW_KERNEL_PATH=$PWD/build /path/to/lmflow-sdk/bin/lmflow kernels --json --contracts
@@ -71,7 +94,7 @@ Expected contract entries for the plugin:
 - `OnnxDrawBoxes`: `inputs: { image: Buffer }`, `outputs: { annotated: Buffer }` (`status: declared`)
 - `OnnxJsonSink`: `inputs: { input: any }` (`Buffer` or `LMFlowGpuBuffer`), `outputs: {}` (`status: declared`)
 
-### 4. Generate Self-Contained Demo Assets & Run End-to-End
+#### 4. Generate Self-Contained Demo Assets & Run End-to-End
 
 ```bash
 python3 scripts/generate_demo_assets.py \
@@ -183,9 +206,9 @@ LMFLOW_KERNEL_PATH=$PWD/build /path/to/lmflow-sdk/bin/lmflow run pipelines/video
 
 | Kernel | Inputs | Outputs | Key Options |
 |---|---|---|---|
-| `OnnxDetect` | `image: Buffer` (RGB `uint8` `Mat`) | `detections: Buffer` (zero-copy pass-through + metadata: `confidence`, `num_detections`, `top_class`, `detections_json`) | `model_path` (required), `output_format` (`auto` / `ssd_mobilenet` / `yolov8` / `grid_scores`), `conf_threshold` (0.25), `iou_threshold` (0.45), `input_width` / `input_height`, `intra_op_threads` (1), `inter_op_threads` (1), `max_detections` (50), `labels_path`, `fail_on_corrupt_frame` (false) |
+| `OnnxDetect` | `image: any` (`Buffer` RGB `uint8` `Mat` or `lmflow.gpu.Buffer` tensor/image) | `detections: any` (zero-copy pass-through + metadata: `confidence`, `num_detections`, `top_class`, `detections_json`) | `model_path` (required), `output_format` (`auto` / `ssd_mobilenet` / `yolov8` / `grid_scores`), `conf_threshold` (0.25), `iou_threshold` (0.45), `input_width` / `input_height`, `intra_op_threads` (1), `inter_op_threads` (1), `max_detections` (50), `labels_path`, `fail_on_corrupt_frame` (false) |
 | `OnnxDrawBoxes` | `image: Buffer` | `annotated: Buffer` | `thickness` (2), `color_r` (32), `color_g` (220), `color_b` (96) |
-| `OnnxJsonSink` | `input: Buffer` | *(sink)* | `output_path`, `branch` (`"default"`) |
+| `OnnxJsonSink` | `input: any` (`Buffer` or `lmflow.gpu.Buffer`) | *(sink)* | `output_path`, `branch` (`"default"`) |
 
 ## License
 
