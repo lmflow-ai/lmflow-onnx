@@ -24,11 +24,6 @@ jobs:
             ort_url: https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-linux-x64-1.20.1.tgz
             ort_dir: onnxruntime-linux-x64-1.20.1
             sdk_suffix: linux-x86_64
-          - name: macos-arm64 (LMFlow SDK + ONNX Runtime)
-            os: macos-15
-            ort_url: https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-osx-arm64-1.20.1.tgz
-            ort_dir: onnxruntime-osx-arm64-1.20.1
-            sdk_suffix: macos-arm64
 
     steps:
       - uses: actions/checkout@v4
