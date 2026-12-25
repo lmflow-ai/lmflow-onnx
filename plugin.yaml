@@ -1,17 +1,23 @@
 schema_version: 1
 name: lmflow-onnx
-version: 0.8.0
+version: 0.9.0
 license: Apache-2.0
 repository: https://github.com/lmflow-ai/lmflow-onnx
-description: Out-of-tree ONNX Runtime real-time vision inference plugin for LMFlow (Plugin ABI v3, LMFlowGpuBuffer zero-copy).
+description: General-purpose out-of-tree ONNX Runtime inference plugin for LMFlow (Plugin ABI v3, multi-I/O OnnxInfer, configurable Execution Providers, LMFlowGpuBuffer zero-copy).
 abi:
   core_abi_version: 6
   plugin_abi_version: 3
   min_lmflow_version: "0.5.1"
 library_target: lmflow_onnx
 kernels:
+  - name: OnnxInfer
+    summary: Model-agnostic, multi-input / multi-output ONNX Runtime pure-tensor inference kernel supporting all 9 LMFlow dtypes plus BOOL, dynamic batch/rank (1..8 dims), zero-copy contiguous CPU/GpuBuffer wrapping, auto_batch, flexible tensor name binding, and configurable Execution Providers (cpu, auto, cuda, tensorrt, coreml, dml, rocm, openvino, dnnl, xnnpack).
+    inputs:
+      - { index: 0, name: input_0, type: any, optional: false }
+    outputs:
+      - { index: 0, name: output_0, type: Buffer, optional: false }
   - name: OnnxDetect
-    summary: Runs ONNX Runtime inference on CPU Buffer (RGB uint8 Mat) or cross-plugin LMFlowGpuBuffer (pre-normalized F32/U8 NCHW/NHWC tensor or RGB8/RGBA8 image), attaches zero-copy metadata (confidence, num_detections, top_class, detections_json), and optionally rejects corrupt all-zero frames for on_error=skip isolation.
+    summary: Runs ONNX Runtime object detection (SSD-MobileNet, YOLOv8/v11, YOLOv5/YOLOX, grid scores) on CPU Buffer (RGB/RGBA uint8/f32 Mat) or cross-plugin LMFlowGpuBuffer, with configurable Execution Providers and normalization, attaching zero-copy detection metadata.
     inputs:
       - { index: 0, name: image, type: any, optional: false }
     outputs:
@@ -28,7 +34,7 @@ kernels:
       - { index: 0, name: input, type: any, optional: false }
     outputs: []
   - name: OnnxSegment
-    summary: Runs ONNX Runtime dense foreground segmentation / alpha matting (e.g. U2Net, MODNet, ISNet, BiRefNet) on HWC U8 RGB/RGBA images or pre-normalized F32 tensors and emits a 2D foreground probability/alpha mask Buffer.
+    summary: Runs ONNX Runtime dense segmentation / alpha matting (U2Net, MODNet, ISNet, BiRefNet, DeepLabV3, SegFormer) on HWC U8 RGB/RGBA images or pre-normalized F32/F16 tensors with configurable Execution Providers, FP16 model support, and probability or multi-class argmax outputs.
     inputs:
       - { index: 0, name: image, type: Buffer, optional: false }
     outputs:
