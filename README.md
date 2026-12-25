@@ -11,7 +11,7 @@ Built strictly against the public **LMFlow CMake SDK** (`find_package(lmflow CON
 
 ## What This Repo Demonstrates
 
-1. **Out-of-tree plugin architecture**: 4 production C++ kernels (`OnnxDetect`, `OnnxDrawBoxes`, `OnnxJsonSink`, `OnnxSegment`) built completely outside the LMFlow source tree against ONNX Runtime C API v1.20+ (supports **SSD-MobileNetV1**, **YOLOv8**, lightweight NCHW grid-score detectors, and dense segmentation / alpha matting models such as **U2Net**, **MODNet**, **ISNet**, and **BiRefNet**).
+1. **Out-of-tree plugin architecture**: 5 production C++ kernels (`OnnxInfer`, `OnnxDetect`, `OnnxDrawBoxes`, `OnnxJsonSink`, `OnnxSegment`) built completely outside the LMFlow source tree against ONNX Runtime C API v1.20+, with shared **Execution Provider** selection (`cpu`, `auto`, `cuda`, `tensorrt`, `coreml`, `dml`, `rocm`, `openvino`, `dnnl`, `xnnpack`, or comma-separated fallback lists such as `"cuda,cpu"`) and support for arbitrary multi-I/O pure-tensor ONNX models, **SSD-MobileNetV1**, **YOLOv8/v11**, **YOLOv5/YOLOX**, grid-score detectors, and FP32/FP16 dense segmentation, semantic argmax, and alpha matting models (**U2Net**, **MODNet**, **ISNet**, **BiRefNet**, **DeepLabV3**, **SegFormer**).
 2. **Same-YAML Python prototype → Native CLI deployment (zero YAML edits)**:
    - Prototype alerting/business logic in Python with `@lmflow.kernel` + zero-copy NumPy frames (`packet.as_mat().as_numpy()`) while running C++ `OnnxDetect` via `lmflow.load_plugin()`.
    - Deploy the exact same `pipelines/vision_detect.yaml` natively in `lmflow run` by overriding only `high_sink_kernel=OnnxJsonSink high_sink_executor=post` — zero Python runtime in production.
@@ -90,9 +90,11 @@ LMFLOW_KERNEL_PATH=$PWD/build /path/to/lmflow-sdk/bin/lmflow kernels --json --co
 ```
 
 Expected contract entries for the plugin:
-- `OnnxDetect`: `inputs: { image: any }` (`Buffer` or `LMFlowGpuBuffer` `lmflow.gpu.Buffer` — pre-normalized `F32` NCHW tensor zero-copy into ORT `CreateTensorWithDataAsOrtValue` or mapped `RGB8`/`RGBA8` image), `outputs: { detections: any }` (forwards input packet with detection metadata; `status: declared`)
+- `OnnxInfer`: dynamic N-input / M-output pure-tensor runner (`status: dynamic`, `inputs_dynamic: true`, `outputs_dynamic: true`, all 9 LMFlow dtypes + `BOOL`, ranks 1..8, zero-copy contiguous CPU/`LMFlowGpuBuffer` wrapping)
+- `OnnxDetect`: `inputs: { image: any }` (`Buffer` RGB/RGBA `uint8`/`f32` or `LMFlowGpuBuffer`), `outputs: { detections: any }` (`status: declared`)
 - `OnnxDrawBoxes`: `inputs: { image: Buffer }`, `outputs: { annotated: Buffer }` (`status: declared`)
 - `OnnxJsonSink`: `inputs: { input: any }` (`Buffer` or `LMFlowGpuBuffer`), `outputs: {}` (`status: declared`)
+- `OnnxSegment`: `inputs: { image: Buffer }` (HWC `U8` RGB/RGBA or pre-normalized `F32`/`F16` tensor), `outputs: { mask: Buffer }` (`status: declared`)
 
 #### 4. Generate Self-Contained Demo Assets & Run End-to-End
 
@@ -204,12 +206,17 @@ LMFLOW_KERNEL_PATH=$PWD/build /path/to/lmflow-sdk/bin/lmflow run pipelines/video
 
 ## Kernel Reference
 
+All three inference kernels (`OnnxInfer`, `OnnxDetect`, `OnnxSegment`) share the same Execution Provider options:
+- `provider` (default `"cpu"`): `"cpu"`, `"auto"` (auto-selects highest-priority available EP with CPU fallback), `"cuda"`, `"tensorrt"`, `"coreml"`, `"dml"`, `"rocm"`, `"openvino"`, `"dnnl"`, `"xnnpack"`, `"qnn"`, or a comma-separated fallback list such as `"tensorrt,cuda,cpu"`.
+- `device_id` (default `0`), `intra_op_threads` (default `1`), `inter_op_threads` (default `1`), `graph_opt_level` (`"disable"` / `"basic"` / `"extended"` / `"all"`), `provider_options` (JSON key-value map forwarded to ORT).
+
 | Kernel | Inputs | Outputs | Key Options |
 |---|---|---|---|
-| `OnnxDetect` | `image: any` (`Buffer` RGB `uint8` `Mat` or `lmflow.gpu.Buffer` tensor/image) | `detections: any` (zero-copy pass-through + metadata: `confidence`, `num_detections`, `top_class`, `detections_json`) | `model_path` (required), `output_format` (`auto` / `ssd_mobilenet` / `yolov8` / `grid_scores`), `conf_threshold` (0.25), `iou_threshold` (0.45), `input_width` / `input_height`, `intra_op_threads` (1), `inter_op_threads` (1), `max_detections` (50), `labels_path`, `fail_on_corrupt_frame` (false) |
+| `OnnxInfer` | *N* dynamic tensor ports (`Buffer` or `lmflow.gpu.Buffer`, ranks 1..8, all 9 LMFlow dtypes + `BOOL`) | *M* dynamic `Buffer` tensor ports (selected model outputs + `inference_ms`, `execution_provider`, `onnx_output_name`) | `model_path` (required), `provider`, `device_id`, `provider_options`, `input_names` / `output_names`, `input_map` / `output_map`, `auto_batch` (false), `forward_metadata` (true) |
+| `OnnxDetect` | `image: any` (`Buffer` RGB/RGBA `uint8`/`f32` `Mat` or `lmflow.gpu.Buffer`) | `detections: any` (zero-copy pass-through + metadata: `confidence`, `num_detections`, `category`, `execution_provider`, `detections_json`) | `model_path` (required), `provider`, `output_format` (`auto` / `ssd_mobilenet` / `yolov8` / `yolov5` / `grid_scores`), `conf_threshold` (0.25), `iou_threshold` (0.45), `scale` (`1/255`), `mean` / `std`, `swap_rb` (false), `input_width` / `input_height`, `max_detections` (50), `labels_path`, `fail_on_corrupt_frame` (false) |
 | `OnnxDrawBoxes` | `image: Buffer` | `annotated: Buffer` | `thickness` (2), `color_r` (32), `color_g` (220), `color_b` (96) |
 | `OnnxJsonSink` | `input: any` (`Buffer` or `lmflow.gpu.Buffer`) | *(sink)* | `output_path`, `branch` (`"default"`) |
-| `OnnxSegment` | `image: Buffer` (HWC `U8` RGB/RGBA or pre-normalized `F32` 3D/4D tensor) | `mask: Buffer` (2D `[H, W]` `U8` or `F32` foreground probability/alpha mask) | `model_path` (required), `output_name` / `output_index` (0), `foreground_class` (0), `activation` (`none` / `sigmoid` / `softmax`), `max_normalize` (false), `normalize_minmax` (false), `mean` / `std`, `scale` (`1/255`), `swap_rb` (false), `resize_to_input` (true), `output_dtype` (`u8` / `f32`), `intra_op_threads` (1), `inter_op_threads` (1), `fail_on_corrupt_frame` (false) |
+| `OnnxSegment` | `image: Buffer` (HWC `U8` RGB/RGBA or pre-normalized `F32`/`F16` 3D/4D tensor) | `mask: Buffer` (2D `[H, W]` `U8`/`F32` probability mask or `U8`/`I32` argmax class-ID map) | `model_path` (required), `provider`, `output_mode` (`probability` / `argmax`), `output_dtype` (`u8` / `f32` / `i32`), `output_layout` (`auto` / `nchw` / `nhwc`), `output_name` / `output_index` (0), `foreground_class` (0), `activation` (`none` / `sigmoid` / `softmax`), `max_normalize` (false), `normalize_minmax` (false), `mean` / `std`, `scale` (`1/255`), `swap_rb` (false), `resize_to_input` (true), `fail_on_corrupt_frame` (false) |
 
 ## Human Silhouette & Alpha Matting Pipelines (Cross-Plugin)
 

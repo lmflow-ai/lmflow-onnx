@@ -118,7 +118,7 @@ inline std::string SerializeDetectionsJson(const std::vector<Detection>& dets) {
 
 class OnnxDetect : public lmflow::Kernel {
  public:
-  enum class OutputFormat { kAuto, kSsdMobilenet, kYoloV8, kGridScores };
+  enum class OutputFormat { kAuto, kSsdMobilenet, kYoloV8, kYoloV5, kGridScores };
 
   static void GetContract(lmflow::Contract& c) {
 #if LMFLOW_ONNX_HAS_GPU_BUFFER
@@ -149,39 +149,87 @@ class OnnxDetect : public lmflow::Kernel {
     }
     model_path_ = model_path;
 
+    ReleaseSession();
+    custom_labels_.clear();
+
     conf_threshold_ = static_cast<float>(cc.OptionF64("conf_threshold", 0.25));
     iou_threshold_ = static_cast<float>(cc.OptionF64("iou_threshold", 0.45));
     max_detections_ = static_cast<int>(cc.OptionI64("max_detections", 50));
-    intra_op_threads_ = static_cast<int>(cc.OptionI64("intra_op_threads", 1));
-    inter_op_threads_ = static_cast<int>(cc.OptionI64("inter_op_threads", 1));
     req_input_width_ = static_cast<int>(cc.OptionI64("input_width", 0));
     req_input_height_ = static_cast<int>(cc.OptionI64("input_height", 0));
     fail_on_corrupt_frame_ = cc.OptionBool("fail_on_corrupt_frame", false);
+    swap_rb_ = cc.OptionBool("swap_rb", false);
 
-    if (conf_threshold_ < 0.0f || conf_threshold_ > 1.0f) {
+    const double scale_d = cc.OptionF64("scale", 1.0 / 255.0);
+    if (!std::isfinite(scale_d) || scale_d <= 0.0) {
+      return cc.Fail("OnnxDetect: 'scale' must be finite and > 0");
+    }
+    scale_ = static_cast<float>(scale_d);
+
+    mean_[0] = 0.0f;
+    mean_[1] = 0.0f;
+    mean_[2] = 0.0f;
+    std_[0] = 1.0f;
+    std_[1] = 1.0f;
+    std_[2] = 1.0f;
+    std::string parse_err;
+    bool has_mean_arr = false;
+    bool has_std_arr = false;
+    const char* raw_json = cc.OptionsJson();
+    if (!detail::ParseJsonFloatArray3(raw_json, "mean", mean_, &has_mean_arr, &parse_err) ||
+        !detail::ParseJsonFloatArray3(raw_json, "std", std_, &has_std_arr, &parse_err)) {
+      return cc.Fail(("OnnxDetect: " + parse_err).c_str());
+    }
+    if (!has_mean_arr) {
+      mean_[0] = static_cast<float>(cc.OptionF64("mean_r", mean_[0]));
+      mean_[1] = static_cast<float>(cc.OptionF64("mean_g", mean_[1]));
+      mean_[2] = static_cast<float>(cc.OptionF64("mean_b", mean_[2]));
+    }
+    if (!has_std_arr) {
+      std_[0] = static_cast<float>(cc.OptionF64("std_r", std_[0]));
+      std_[1] = static_cast<float>(cc.OptionF64("std_g", std_[1]));
+      std_[2] = static_cast<float>(cc.OptionF64("std_b", std_[2]));
+    }
+    for (int c = 0; c < 3; ++c) {
+      if (!std::isfinite(mean_[c])) {
+        return cc.Fail("OnnxDetect: mean values must be finite");
+      }
+      if (!std::isfinite(std_[c]) || std_[c] <= 0.0f) {
+        return cc.Fail("OnnxDetect: std values must be finite and > 0");
+      }
+    }
+
+    if (!std::isfinite(conf_threshold_) || conf_threshold_ < 0.0f || conf_threshold_ > 1.0f) {
       return cc.Fail("OnnxDetect: conf_threshold must be in [0, 1]");
     }
-    if (iou_threshold_ <= 0.0f || iou_threshold_ > 1.0f) {
+    if (!std::isfinite(iou_threshold_) || iou_threshold_ <= 0.0f || iou_threshold_ > 1.0f) {
       return cc.Fail("OnnxDetect: iou_threshold must be in (0, 1]");
     }
     if (max_detections_ <= 0) {
       return cc.Fail("OnnxDetect: max_detections must be positive");
     }
-    if (intra_op_threads_ <= 0 || inter_op_threads_ <= 0) {
-      return cc.Fail("OnnxDetect: thread counts must be positive");
+
+    std::string err;
+    if (!detail::ParseSessionConfig(cc, &session_cfg_, &err)) {
+      return cc.Fail(("OnnxDetect: " + err).c_str());
     }
 
-    const std::string fmt = cc.OptionStr("output_format", "auto");
+    const std::string fmt = detail::ToLowerAscii(detail::TrimAscii(
+        cc.OptionStr("output_format", "auto")));
     if (fmt == "auto") {
       output_format_ = OutputFormat::kAuto;
     } else if (fmt == "ssd_mobilenet") {
       output_format_ = OutputFormat::kSsdMobilenet;
     } else if (fmt == "yolov8") {
       output_format_ = OutputFormat::kYoloV8;
+    } else if (fmt == "yolov5") {
+      output_format_ = OutputFormat::kYoloV5;
     } else if (fmt == "grid_scores") {
       output_format_ = OutputFormat::kGridScores;
     } else {
-      return cc.Fail(("OnnxDetect: unsupported output_format '" + fmt + "'").c_str());
+      return cc.Fail(("OnnxDetect: unsupported output_format '" + fmt +
+                      "' (expected auto, ssd_mobilenet, yolov8, yolov5, or grid_scores)")
+                         .c_str());
     }
 
     const std::string labels_path = cc.OptionStr("labels_path", "");
@@ -197,31 +245,10 @@ class OnnxDetect : public lmflow::Kernel {
       }
     }
 
-    std::string err;
-    OrtEnv* env = detail::SharedOrtEnv(&err);
-    if (!env) return cc.Fail(("OnnxDetect: " + err).c_str());
-
-    if (!detail::CheckOrt(api_, api_->CreateSessionOptions(&session_opts_), &err) ||
-        !detail::CheckOrt(api_, api_->SetIntraOpNumThreads(session_opts_, intra_op_threads_), &err) ||
-        !detail::CheckOrt(api_, api_->SetInterOpNumThreads(session_opts_, inter_op_threads_), &err) ||
-        !detail::CheckOrt(
-            api_,
-            api_->SetSessionGraphOptimizationLevel(session_opts_, ORT_ENABLE_ALL),
-            &err) ||
-        !detail::CheckOrt(
-            api_,
-            api_->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem_info_),
-            &err)) {
+    if (!detail::CreateOrtSession(api_, model_path_, session_cfg_, &session_opts_, &session_,
+                                  &mem_info_, &active_provider_, &err)) {
       ReleaseSession();
-      return cc.Fail(("OnnxDetect: session setup failed: " + err).c_str());
-    }
-
-    const auto ort_model_path = detail::ToOrtPath(model_path_);
-    if (!detail::CheckOrt(
-            api_, api_->CreateSession(env, ort_model_path.c_str(), session_opts_, &session_),
-            &err)) {
-      ReleaseSession();
-      return cc.Fail(("OnnxDetect: failed to load model '" + model_path_ + "': " + err).c_str());
+      return cc.Fail(("OnnxDetect: " + err).c_str());
     }
 
     if (!InspectModelMetadata(&err)) {
@@ -231,6 +258,7 @@ class OnnxDetect : public lmflow::Kernel {
 
     const std::string init_msg =
         "OnnxDetect initialized model=" + model_path_ +
+        " provider=" + active_provider_ +
         " input=" + input_name_ +
         " (" + (input_is_uint8_ ? "uint8" : "float32") + ", " +
         (input_is_nhwc_ ? "NHWC" : "NCHW") + ", " +
@@ -468,8 +496,9 @@ class OnnxDetect : public lmflow::Kernel {
       if (buf.device != LMFLOW_DEVICE_CPU) {
         return cc.Fail("OnnxDetect: CPU Mat buffer required");
       }
-      if (buf.ndim != 3 || buf.shape[0] < 4 || buf.shape[1] < 4 || buf.shape[2] != 3) {
-        return cc.Fail("OnnxDetect: expected 3D HxWx3 image Mat with H>=4, W>=4");
+      if (buf.ndim != 3 || buf.shape[0] < 4 || buf.shape[1] < 4 ||
+          (buf.shape[2] != 3 && buf.shape[2] != 4)) {
+        return cc.Fail("OnnxDetect: expected 3D HxWx3 or HxWx4 image Mat with H>=4, W>=4");
       }
       if (buf.dtype != LMFLOW_DTYPE_U8 && buf.dtype != LMFLOW_DTYPE_F32) {
         return cc.Fail("OnnxDetect: expected U8 or F32 image Mat");
@@ -572,6 +601,7 @@ class OnnxDetect : public lmflow::Kernel {
         packet.SetMetadata("category", top_category.c_str()) != LMFLOW_OK ||
         packet.SetMetadata("num_detections", static_cast<int64_t>(detections.size())) != LMFLOW_OK ||
         packet.SetMetadata("inference_ms", infer_ms) != LMFLOW_OK ||
+        packet.SetMetadata("execution_provider", active_provider_.c_str()) != LMFLOW_OK ||
         packet.SetMetadata("detections_json", det_json.c_str()) != LMFLOW_OK ||
         packet.SetMetadata("input_source", input_source) != LMFLOW_OK) {
       return cc.Fail("OnnxDetect: failed to attach detection metadata");
@@ -598,6 +628,7 @@ class OnnxDetect : public lmflow::Kernel {
     os << std::fixed << std::setprecision(2)
        << "OnnxDetect run complete: frames=" << frames
        << ", detections=" << dets
+       << ", provider=" << active_provider_
        << ", avg_infer_ms=" << avg_ms;
     cc.LogInfo(os.str().c_str());
     return lmflow::Status::Ok();
@@ -773,59 +804,68 @@ class OnnxDetect : public lmflow::Kernel {
     return static_cast<uint8_t>(std::max(0.0f, std::min(255.0f, scaled)));
   }
 
-  static float SampleF32Norm(const LMFlowBuffer& buf, int y, int x, int c) {
+  float SampleF32Norm(const LMFlowBuffer& buf, int y, int x, int c) const {
+    const int sc = swap_rb_ ? (2 - c) : c;
     const auto* ptr =
-        static_cast<const uint8_t*>(buf.data) + y * buf.strides[0] + x * buf.strides[1] + c * buf.strides[2];
-    if (buf.dtype == LMFLOW_DTYPE_U8) return static_cast<float>(*ptr) * (1.0f / 255.0f);
+        static_cast<const uint8_t*>(buf.data) + y * buf.strides[0] + x * buf.strides[1] + sc * buf.strides[2];
     float v = 0.0f;
-    std::memcpy(&v, ptr, sizeof(float));
-    return v > 1.0f ? (v * (1.0f / 255.0f)) : v;
+    if (buf.dtype == LMFLOW_DTYPE_U8) {
+      v = static_cast<float>(*ptr) * scale_;
+    } else {
+      std::memcpy(&v, ptr, sizeof(float));
+      if (v > 1.0f) v *= scale_;
+    }
+    return (v - mean_[c]) / std_[c];
   }
 
-  static void PrepareU8Nhwc(const LMFlowBuffer& buf, int sh, int sw, int dh, int dw,
-                            std::vector<uint8_t>* out) {
+  void PrepareU8Nhwc(const LMFlowBuffer& buf, int sh, int sw, int dh, int dw,
+                     std::vector<uint8_t>* out) const {
     out->resize(static_cast<size_t>(dh) * static_cast<size_t>(dw) * 3);
     uint8_t* dst = out->data();
     const bool same_size = (sh == dh && sw == dw);
     const bool contiguous_u8 =
-        same_size && buf.dtype == LMFLOW_DTYPE_U8 && buf.strides[2] == 1 &&
+        !swap_rb_ && same_size && buf.dtype == LMFLOW_DTYPE_U8 && buf.strides[2] == 1 &&
         buf.strides[1] == 3 && buf.strides[0] == static_cast<int64_t>(sw) * 3;
     if (contiguous_u8) {
       std::memcpy(dst, buf.data, out->size());
       return;
     }
+    const int c0 = swap_rb_ ? 2 : 0;
+    const int c2 = swap_rb_ ? 0 : 2;
     for (int y = 0; y < dh; ++y) {
       const int sy = same_size ? y : (y * sh) / dh;
       for (int x = 0; x < dw; ++x) {
         const int sx = same_size ? x : (x * sw) / dw;
         const size_t idx = (static_cast<size_t>(y) * dw + x) * 3;
-        dst[idx + 0] = SampleU8(buf, sy, sx, 0);
+        dst[idx + 0] = SampleU8(buf, sy, sx, c0);
         dst[idx + 1] = SampleU8(buf, sy, sx, 1);
-        dst[idx + 2] = SampleU8(buf, sy, sx, 2);
+        dst[idx + 2] = SampleU8(buf, sy, sx, c2);
       }
     }
   }
 
-  static void PrepareU8Nchw(const LMFlowBuffer& buf, int sh, int sw, int dh, int dw,
-                            std::vector<uint8_t>* out) {
+  void PrepareU8Nchw(const LMFlowBuffer& buf, int sh, int sw, int dh, int dw,
+                     std::vector<uint8_t>* out) const {
     const size_t plane = static_cast<size_t>(dh) * static_cast<size_t>(dw);
     out->resize(plane * 3);
     uint8_t* dst = out->data();
     const bool same_size = (sh == dh && sw == dw);
+    const int c0 = swap_rb_ ? 2 : 0;
+    const int c2 = swap_rb_ ? 0 : 2;
     for (int y = 0; y < dh; ++y) {
       const int sy = same_size ? y : (y * sh) / dh;
       for (int x = 0; x < dw; ++x) {
         const int sx = same_size ? x : (x * sw) / dw;
         const size_t off = static_cast<size_t>(y) * dw + x;
-        dst[off] = SampleU8(buf, sy, sx, 0);
+        dst[off] = SampleU8(buf, sy, sx, c0);
         dst[plane + off] = SampleU8(buf, sy, sx, 1);
-        dst[2 * plane + off] = SampleU8(buf, sy, sx, 2);
+        dst[2 * plane + off] = SampleU8(buf, sy, sx, c2);
       }
     }
   }
 
-  static void PrepareF32Nchw(const LMFlowBuffer& buf, int sh, int sw, int dh, int dw,
-                             std::vector<float>* out) {
+  void PrepareF32Nchw(const LMFlowBuffer& buf, int sh, int sw, int dh, int dw,
+                      std::vector<float>* out) const {
     const size_t plane = static_cast<size_t>(dh) * static_cast<size_t>(dw);
     out->resize(plane * 3);
     float* dst = out->data();
@@ -842,8 +882,8 @@ class OnnxDetect : public lmflow::Kernel {
     }
   }
 
-  static void PrepareF32Nhwc(const LMFlowBuffer& buf, int sh, int sw, int dh, int dw,
-                             std::vector<float>* out) {
+  void PrepareF32Nhwc(const LMFlowBuffer& buf, int sh, int sw, int dh, int dw,
+                      std::vector<float>* out) const {
     out->resize(static_cast<size_t>(dh) * static_cast<size_t>(dw) * 3);
     float* dst = out->data();
     const bool same_size = (sh == dh && sw == dw);
@@ -865,7 +905,9 @@ class OnnxDetect : public lmflow::Kernel {
       return custom_labels_[static_cast<size_t>(class_id)];
     }
     if (fmt == OutputFormat::kSsdMobilenet) return Coco91Label(class_id);
-    if (fmt == OutputFormat::kYoloV8) return Coco80Label(class_id);
+    if (fmt == OutputFormat::kYoloV8 || fmt == OutputFormat::kYoloV5) {
+      return Coco80Label(class_id);
+    }
     return GridDemoLabel(class_id);
   }
 
@@ -1006,6 +1048,68 @@ class OnnxDetect : public lmflow::Kernel {
       return true;
     }
 
+    if (fmt == OutputFormat::kYoloV5) {
+      // YOLOv5 / YOLOX: [1, A, 5+C] (or [1, 5+C, A]) where attr 4 is objectness.
+      std::vector<int64_t> dims;
+      const float* data = nullptr;
+      if (!GetOutputTensorInfo(outs[0], &dims, &data, err)) return false;
+      if (dims.size() != 3 || dims[0] != 1) {
+        *err = "yolov5 format expects [1, A, 5+C] or [1, 5+C, A] output tensor";
+        return false;
+      }
+      // Prefer [1, A, 5+C] when last dim >= 6; only transpose if dims[1] >= 6 and dims[2] > dims[1]*4.
+      const bool channels_first = (dims[1] >= 6 && dims[2] > dims[1] * 4);
+      const int num_attrs = static_cast<int>(channels_first ? dims[1] : dims[2]);
+      const int num_anchors = static_cast<int>(channels_first ? dims[2] : dims[1]);
+      if (num_attrs < 6) {
+        *err = "yolov5 output must have at least 6 channels (cx,cy,w,h,obj,class...)";
+        return false;
+      }
+      const int num_classes = num_attrs - 5;
+      const float inv_w = img_w > 0 ? (1.0f / static_cast<float>(img_w)) : 1.0f;
+      const float inv_h = img_h > 0 ? (1.0f / static_cast<float>(img_h)) : 1.0f;
+
+      auto at = [&](int attr, int anchor) -> float {
+        return channels_first ? data[static_cast<size_t>(attr) * num_anchors + anchor]
+                              : data[static_cast<size_t>(anchor) * num_attrs + attr];
+      };
+
+      for (int a = 0; a < num_anchors; ++a) {
+        const float obj = at(4, a);
+        if (obj < conf_threshold_) continue;
+        int best_cls = -1;
+        float best_score = conf_threshold_;
+        for (int c = 0; c < num_classes; ++c) {
+          const float s = obj * at(5 + c, a);
+          if (s >= best_score) {
+            best_score = s;
+            best_cls = c;
+          }
+        }
+        if (best_cls < 0) continue;
+        float cx = at(0, a);
+        float cy = at(1, a);
+        float bw = at(2, a);
+        float bh = at(3, a);
+        if (bw > 1.5f || bh > 1.5f || cx > 1.5f || cy > 1.5f) {
+          cx *= inv_w;
+          cy *= inv_h;
+          bw *= inv_w;
+          bh *= inv_h;
+        }
+        Detection d;
+        d.x1 = detail::Clamp01(cx - 0.5f * bw);
+        d.y1 = detail::Clamp01(cy - 0.5f * bh);
+        d.x2 = detail::Clamp01(cx + 0.5f * bw);
+        d.y2 = detail::Clamp01(cy + 0.5f * bh);
+        d.score = best_score;
+        d.class_id = best_cls;
+        d.label = LabelFor(fmt, best_cls);
+        dets->push_back(std::move(d));
+      }
+      return true;
+    }
+
     // YOLOv8/v11: [1, 4+C, A] or [1, A, 4+C]
     std::vector<int64_t> dims;
     const float* data = nullptr;
@@ -1071,6 +1175,8 @@ class OnnxDetect : public lmflow::Kernel {
   OrtMemoryInfo* mem_info_ = nullptr;
 
   std::string model_path_;
+  detail::SessionConfig session_cfg_;
+  std::string active_provider_ = "CPUExecutionProvider";
   std::string input_name_;
   std::vector<std::string> output_names_;
   std::vector<std::string> custom_labels_;
@@ -1079,13 +1185,15 @@ class OnnxDetect : public lmflow::Kernel {
   bool input_is_uint8_ = false;
   bool input_is_nhwc_ = false;
   bool fail_on_corrupt_frame_ = false;
+  bool swap_rb_ = false;
   int req_input_width_ = 0;
   int req_input_height_ = 0;
   int model_width_ = 0;
   int model_height_ = 0;
   int max_detections_ = 50;
-  int intra_op_threads_ = 1;
-  int inter_op_threads_ = 1;
+  float scale_ = 1.0f / 255.0f;
+  float mean_[3] = {0.0f, 0.0f, 0.0f};
+  float std_[3] = {1.0f, 1.0f, 1.0f};
   float conf_threshold_ = 0.25f;
   float iou_threshold_ = 0.45f;
 

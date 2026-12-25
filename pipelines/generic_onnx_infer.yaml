@@ -1,0 +1,64 @@
+# Generic Pure-Tensor ONNX Inference Pipeline (Zero Python runtime required).
+#
+# Composes:
+#   - Built-in CV:     ImageRead, SinkKernel
+#   - lmflow-image:    LetterboxResize -> ImageToTensor (produces F32 NCHW [3, H, W])
+#   - lmflow-onnx:     OnnxInfer (model-agnostic N-in / M-out pure-tensor ORT runner;
+#                      auto_batch=true adds batch axis [1, 3, H, W] with zero copy)
+#
+# Run natively via lmflow CLI:
+#   LMFLOW_KERNEL_PATH=/path/to/build-lmflow-onnx:/path/to/build-lmflow-image \
+#     lmflow run pipelines/generic_onnx_infer.yaml -- \
+#       input_path=portrait.png \
+#       model_path=tiny_matting_net.onnx \
+#       input_width=64 input_height=64 \
+#       provider=auto infer_threads=2
+
+stats: full
+
+executors:
+  - { name: io,    type: ThreadPoolExecutor, num_threads: 1 }
+  - { name: pre,   type: ThreadPoolExecutor, num_threads: 1 }
+  - { name: infer, type: ThreadPoolExecutor, num_threads: 1 }
+
+nodes:
+  - name: reader
+    kernel: ImageRead
+    executor: io
+    output_ports: [image]
+    options:
+      path: "${input_path}"
+
+  - name: letterbox
+    kernel: LetterboxResize
+    executor: pre
+    input_ports: [image]
+    output_ports: [resized]
+    options:
+      width: ${input_width}
+      height: ${input_height}
+
+  - name: to_tensor
+    kernel: ImageToTensor
+    executor: pre
+    input_ports: [resized]
+    output_ports: [tensor_chw]
+    options:
+      layout: "nchw"
+      scale: 0.00392156862745098
+
+  - name: infer
+    kernel: OnnxInfer
+    executor: infer
+    input_ports: [tensor_chw]
+    output_ports: [model_out]
+    options:
+      model_path: "${model_path}"
+      provider: "${provider}"
+      intra_op_threads: ${infer_threads}
+      auto_batch: true
+
+  - name: sink
+    kernel: SinkKernel
+    executor: io
+    input_ports: [model_out]
