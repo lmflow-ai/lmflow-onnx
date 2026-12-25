@@ -1,6 +1,6 @@
 schema_version: 1
 name: lmflow-onnx
-version: 0.7.1
+version: 0.8.0
 license: Apache-2.0
 repository: https://github.com/lmflow-ai/lmflow-onnx
 description: Out-of-tree ONNX Runtime real-time vision inference plugin for LMFlow (Plugin ABI v3, LMFlowGpuBuffer zero-copy).
@@ -27,3 +27,9 @@ kernels:
     inputs:
       - { index: 0, name: input, type: any, optional: false }
     outputs: []
+  - name: OnnxSegment
+    summary: Runs ONNX Runtime dense foreground segmentation / alpha matting (e.g. U2Net, MODNet, ISNet, BiRefNet) on HWC U8 RGB/RGBA images or pre-normalized F32 tensors and emits a 2D foreground probability/alpha mask Buffer.
+    inputs:
+      - { index: 0, name: image, type: Buffer, optional: false }
+    outputs:
+      - { index: 0, name: mask, type: Buffer, optional: false }

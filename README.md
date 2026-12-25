@@ -11,7 +11,7 @@ Built strictly against the public **LMFlow CMake SDK** (`find_package(lmflow CON
 
 ## What This Repo Demonstrates
 
-1. **Out-of-tree plugin architecture**: 3 production C++ kernels (`OnnxDetect`, `OnnxDrawBoxes`, `OnnxJsonSink`) built completely outside the LMFlow source tree against ONNX Runtime C API v1.20+ (supports **SSD-MobileNetV1**, **YOLOv8**, and lightweight NCHW grid-score detectors).
+1. **Out-of-tree plugin architecture**: 4 production C++ kernels (`OnnxDetect`, `OnnxDrawBoxes`, `OnnxJsonSink`, `OnnxSegment`) built completely outside the LMFlow source tree against ONNX Runtime C API v1.20+ (supports **SSD-MobileNetV1**, **YOLOv8**, lightweight NCHW grid-score detectors, and dense segmentation / alpha matting models such as **U2Net**, **MODNet**, **ISNet**, and **BiRefNet**).
 2. **Same-YAML Python prototype → Native CLI deployment (zero YAML edits)**:
    - Prototype alerting/business logic in Python with `@lmflow.kernel` + zero-copy NumPy frames (`packet.as_mat().as_numpy()`) while running C++ `OnnxDetect` via `lmflow.load_plugin()`.
    - Deploy the exact same `pipelines/vision_detect.yaml` natively in `lmflow run` by overriding only `high_sink_kernel=OnnxJsonSink high_sink_executor=post` — zero Python runtime in production.
@@ -209,6 +209,37 @@ LMFLOW_KERNEL_PATH=$PWD/build /path/to/lmflow-sdk/bin/lmflow run pipelines/video
 | `OnnxDetect` | `image: any` (`Buffer` RGB `uint8` `Mat` or `lmflow.gpu.Buffer` tensor/image) | `detections: any` (zero-copy pass-through + metadata: `confidence`, `num_detections`, `top_class`, `detections_json`) | `model_path` (required), `output_format` (`auto` / `ssd_mobilenet` / `yolov8` / `grid_scores`), `conf_threshold` (0.25), `iou_threshold` (0.45), `input_width` / `input_height`, `intra_op_threads` (1), `inter_op_threads` (1), `max_detections` (50), `labels_path`, `fail_on_corrupt_frame` (false) |
 | `OnnxDrawBoxes` | `image: Buffer` | `annotated: Buffer` | `thickness` (2), `color_r` (32), `color_g` (220), `color_b` (96) |
 | `OnnxJsonSink` | `input: any` (`Buffer` or `lmflow.gpu.Buffer`) | *(sink)* | `output_path`, `branch` (`"default"`) |
+| `OnnxSegment` | `image: Buffer` (HWC `U8` RGB/RGBA or pre-normalized `F32` 3D/4D tensor) | `mask: Buffer` (2D `[H, W]` `U8` or `F32` foreground probability/alpha mask) | `model_path` (required), `output_name` / `output_index` (0), `foreground_class` (0), `activation` (`none` / `sigmoid` / `softmax`), `max_normalize` (false), `normalize_minmax` (false), `mean` / `std`, `scale` (`1/255`), `swap_rb` (false), `resize_to_input` (true), `output_dtype` (`u8` / `f32`), `intra_op_threads` (1), `inter_op_threads` (1), `fail_on_corrupt_frame` (false) |
+
+## Human Silhouette & Alpha Matting Pipelines (Cross-Plugin)
+
+`pipelines/human_silhouette.yaml` and `pipelines/human_cutout.yaml` compose two independent Plugin ABI v3 libraries with zero Python inference/imaging code:
+
+- **`lmflow-onnx`**: `OnnxSegment` runs ONNX Runtime segmentation/matting (`u2net_human_seg.onnx`, `modnet.onnx`, `isnet`, `birefnet`, etc.).
+- **`plugins/lmflow-image`** (from the main LMFlow repository): `GuidedFilter` (3×3 RGB covariance edge refinement) → `GaussianBlur` (separable alpha feathering) → `AlphaCompose` (solid RGBA silhouette or transparent foreground cutout).
+
+Run directly via the native `lmflow` CLI (or via the thin `python/run_silhouette.py` orchestrator):
+
+```bash
+LMFLOW_KERNEL_PATH=$PWD/build:/path/to/build-lmflow-image \
+  lmflow run pipelines/human_silhouette.yaml -- \
+    input_path=portrait.jpg output_path=silhouette.png \
+    model_path=u2net_human_seg.onnx \
+    max_normalize=true normalize_minmax=true \
+    mean_r=0.485 mean_g=0.456 mean_b=0.406 \
+    std_r=0.229 std_g=0.224 std_b=0.225 \
+    guided_radius=8 guided_eps=0.001 guided_subsample=1 \
+    feather_sigma=1.5 fill_r=0 fill_g=0 fill_b=0 infer_threads=4
+```
+
+Or via the thin Python orchestrator (uses `lmflow.load_plugin()` + `lmflow.Graph.from_yaml()`, or `--cli`):
+
+```bash
+python3 python/run_silhouette.py \
+  --plugin-dir build --plugin-dir /path/to/build-lmflow-image \
+  --input portrait.jpg --output silhouette.png \
+  --model u2net_human_seg.onnx --preset u2net
+```
 
 ## License
 

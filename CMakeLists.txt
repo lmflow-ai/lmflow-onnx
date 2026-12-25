@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(lmflow_onnx VERSION 0.7.1 LANGUAGES CXX)
+project(lmflow_onnx VERSION 0.8.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -68,15 +68,17 @@ if(BUILD_TESTING)
 
   set(_demo_assets_dir "${CMAKE_CURRENT_BINARY_DIR}/test_assets")
   set(_demo_model "${_demo_assets_dir}/tiny_vision_detector.onnx")
+  set(_matting_model "${_demo_assets_dir}/tiny_matting_net.onnx")
+  set(_portrait_img "${_demo_assets_dir}/portrait.png")
 
   add_custom_command(
-    OUTPUT "${_demo_model}"
+    OUTPUT "${_demo_model}" "${_matting_model}" "${_portrait_img}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_demo_assets.py"
       --out-dir "${_demo_assets_dir}" --frames 30 --width 320 --height 240 --inject-corrupt 2
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_demo_assets.py"
-    COMMENT "Generating deterministic ONNX opset-17 CNN detector and test frames"
+    COMMENT "Generating deterministic ONNX opset-17 detector/matting models and test frames"
   )
-  add_custom_target(lmflow_onnx_test_assets ALL DEPENDS "${_demo_model}")
+  add_custom_target(lmflow_onnx_test_assets ALL DEPENDS "${_demo_model}" "${_matting_model}" "${_portrait_img}")
 
   # 1. Standalone KernelRunner C++ unit test.
   add_executable(onnx_plugin_test tests/onnx_plugin_test.cc)
@@ -100,17 +102,39 @@ if(BUILD_TESTING)
     endif()
   endif()
   add_dependencies(onnx_plugin_test lmflow_onnx_test_assets)
-  add_test(NAME onnx_plugin_test COMMAND onnx_plugin_test "${_demo_model}")
+  add_test(NAME onnx_plugin_test COMMAND onnx_plugin_test "${_demo_model}" "${_matting_model}")
 
   # 2. CLI contract probing and flagship vision pipeline smoke test.
   if(TARGET lmflow::cli)
     add_test(
       NAME cli_onnx_contracts
       COMMAND "${Python3_EXECUTABLE}" -c
-        "import json, os, subprocess, sys; env = dict(os.environ, LMFLOW_KERNEL_PATH=sys.argv[2]); out = subprocess.check_output([sys.argv[1], 'kernels', '--json', '--contracts'], env=env, text=True); by_name = {k['name']: k for k in json.loads(out)['kernels']}; [exec('assert by_name[n][\"contract\"][\"status\"] == \"declared\", by_name[n]') for n in ('OnnxDetect', 'OnnxDrawBoxes', 'OnnxJsonSink')]; print('cli_onnx_contracts: OK (OnnxDetect, OnnxDrawBoxes, OnnxJsonSink)')"
+        "import json, os, subprocess, sys; env = dict(os.environ, LMFLOW_KERNEL_PATH=sys.argv[2]); out = subprocess.check_output([sys.argv[1], 'kernels', '--json', '--contracts'], env=env, text=True); by_name = {k['name']: k for k in json.loads(out)['kernels']}; [exec('assert by_name[n][\"contract\"][\"status\"] == \"declared\", by_name[n]') for n in ('OnnxDetect', 'OnnxDrawBoxes', 'OnnxJsonSink', 'OnnxSegment')]; print('cli_onnx_contracts: OK (OnnxDetect, OnnxDrawBoxes, OnnxJsonSink, OnnxSegment)')"
         "$<TARGET_FILE:lmflow::cli>"
         "$<TARGET_FILE_DIR:lmflow_onnx>"
     )
+
+    # Optional cross-plugin end-to-end human silhouette smoke test when
+    # plugins/lmflow-image build directory is supplied via -DLMFLOW_IMAGE_PLUGIN_DIR=<dir>.
+    set(LMFLOW_IMAGE_PLUGIN_DIR "" CACHE PATH "Optional build directory containing liblmflow_image for cross-plugin silhouette CTest")
+    if(LMFLOW_IMAGE_PLUGIN_DIR)
+      add_test(
+        NAME cli_human_silhouette_smoke
+        COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/python/run_silhouette.py"
+          --cli "$<TARGET_FILE:lmflow::cli>"
+          --plugin-dir "$<TARGET_FILE_DIR:lmflow_onnx>"
+          --plugin-dir "${LMFLOW_IMAGE_PLUGIN_DIR}"
+          --input "${_portrait_img}"
+          --output "${CMAKE_CURRENT_BINARY_DIR}/cli_out/silhouette.png"
+          --model "${_matting_model}"
+          --preset tiny
+          --guided-radius 4
+          --guided-eps 0.001
+          --feather-sigma 1.0
+          --infer-threads 1
+      )
+    endif()
 
     add_test(
       NAME cli_vision_pipeline_smoke

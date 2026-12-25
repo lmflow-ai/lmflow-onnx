@@ -189,6 +189,67 @@ def build_tiny_cnn_detector(output_path: pathlib.Path) -> None:
     output_path.write_bytes(model)
 
 
+def build_tiny_matting_net(output_path: pathlib.Path) -> None:
+    """Build a deterministic ONNX opset-17 Conv2D+Sigmoid foreground matting network.
+
+    Input:  image [1, 3, 64, 64] float32 (RGB in [0, 1])
+    Output: alpha [1, 1, 64, 64] float32 (foreground probability in (0, 1))
+    Separates warm foreground subjects (high R/G, low B) from cool dark backgrounds.
+    """
+    w = np.zeros((1, 3, 3, 3), dtype=np.float32)
+    scale = 1.0 / 9.0
+    w[0, 0, :, :] = +12.0 * scale
+    w[0, 1, :, :] = +4.0 * scale
+    w[0, 2, :, :] = -12.0 * scale
+    b = np.array([-1.6], dtype=np.float32)
+
+    nodes = [
+        _node("Conv", ["image", "w", "b"], ["logits"], "conv1", [
+            _attr_ints("kernel_shape", [3, 3]),
+            _attr_ints("strides", [1, 1]),
+            _attr_ints("pads", [1, 1, 1, 1]),
+        ]),
+        _node("Sigmoid", ["logits"], ["alpha"], "sigmoid1"),
+    ]
+    inits = [
+        _tensor_f32("w", w),
+        _tensor_f32("b", b),
+    ]
+    graph = b"".join(
+        [_field_bytes(1, n) for n in nodes]
+        + [_field_str(2, "tiny_matting_net")]
+        + [_field_bytes(5, t) for t in inits]
+        + [_field_bytes(11, _value_info_f32("image", [1, 3, 64, 64]))]
+        + [_field_bytes(12, _value_info_f32("alpha", [1, 1, 64, 64]))]
+    )
+    opset = _field_str(1, "") + _field_varint(2, 17)
+    model = (
+        _field_varint(1, 8)
+        + _field_str(2, "lmflow-onnx")
+        + _field_bytes(7, graph)
+        + _field_bytes(8, opset)
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_bytes(model)
+
+
+def generate_portrait_image(output_path: pathlib.Path, width: int = 160, height: int = 160) -> None:
+    """Generate a synthetic portrait (warm person silhouette over cool dark studio bg)."""
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    # Head circle + torso ellipse
+    head = ((xx - width * 0.5) / (width * 0.16)) ** 2 + ((yy - height * 0.30) / (height * 0.16)) ** 2
+    body = ((xx - width * 0.5) / (width * 0.30)) ** 2 + ((yy - height * 0.78) / (height * 0.36)) ** 2
+    dist = np.minimum(head, body)
+    # Soft 3-pixel anti-aliased boundary for guided-filter edge refinement testing.
+    fg = np.clip((1.05 - dist) / 0.10, 0.0, 1.0)[..., None]
+
+    bg_rgb = np.array([28.0, 42.0, 88.0], dtype=np.float32)
+    fg_rgb = np.array([232.0, 178.0, 128.0], dtype=np.float32)
+    img = np.clip(np.rint(bg_rgb * (1.0 - fg) + fg_rgb * fg), 0, 255).astype(np.uint8)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(img, mode="RGB").save(output_path)
+
+
 def generate_frames(frames_dir: pathlib.Path, count: int, width: int, height: int,
                     inject_corrupt: int) -> None:
     frames_dir.mkdir(parents=True, exist_ok=True)
@@ -240,9 +301,15 @@ def main() -> int:
     args = ap.parse_args()
 
     model_path = args.out_dir / "tiny_vision_detector.onnx"
+    matting_model_path = args.out_dir / "tiny_matting_net.onnx"
+    portrait_path = args.out_dir / "portrait.png"
     build_tiny_cnn_detector(model_path)
+    build_tiny_matting_net(matting_model_path)
+    generate_portrait_image(portrait_path)
     generate_frames(args.out_dir / "frames", args.frames, args.width, args.height, args.inject_corrupt)
     print(f"Generated model: {model_path} ({model_path.stat().st_size} bytes)")
+    print(f"Generated matting model: {matting_model_path} ({matting_model_path.stat().st_size} bytes)")
+    print(f"Generated portrait: {portrait_path}")
     print(f"Generated {args.frames} frames ({args.width}x{args.height}, {args.inject_corrupt} corrupt) in {args.out_dir / 'frames'}")
     return 0
 
