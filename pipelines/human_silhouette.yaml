@@ -1,0 +1,95 @@
+# Pluginized Human Silhouette Pipeline (Zero Python runtime required).
+#
+# Composes two independent Plugin ABI v3 libraries + built-in CV IO:
+#   - Built-in CV:     ImageRead, ImageWrite, SinkKernel
+#   - lmflow-onnx:     OnnxSegment (ONNX Runtime inference: U2Net, MODNet, ISNet, BiRefNet, ...)
+#   - lmflow-image:    GuidedFilter (3x3 RGB covariance edge refinement),
+#                      GaussianBlur (separable alpha feathering),
+#                      AlphaCompose (solid RGBA silhouette output)
+#
+# Run natively via lmflow CLI:
+#   LMFLOW_KERNEL_PATH=/path/to/build-lmflow-onnx:/path/to/build-lmflow-image \
+#     lmflow run pipelines/human_silhouette.yaml -- \
+#       input_path=portrait.jpg \
+#       output_path=silhouette.png \
+#       model_path=u2net_human_seg.onnx \
+#       max_normalize=true normalize_minmax=true \
+#       mean_r=0.485 mean_g=0.456 mean_b=0.406 \
+#       std_r=0.229 std_g=0.224 std_b=0.225 \
+#       guided_radius=8 guided_eps=0.001 guided_subsample=1 \
+#       feather_sigma=1.5 fill_r=0 fill_g=0 fill_b=0 infer_threads=4
+
+stats: full
+
+executors:
+  - { name: io,    type: ThreadPoolExecutor, num_threads: 1 }
+  - { name: infer, type: ThreadPoolExecutor, num_threads: 1 }
+  - { name: post,  type: ThreadPoolExecutor, num_threads: 2 }
+
+nodes:
+  - name: reader
+    kernel: ImageRead
+    executor: io
+    output_ports: [image]
+    options:
+      path: "${input_path}"
+
+  - name: segment
+    kernel: OnnxSegment
+    executor: infer
+    input_ports: [image]
+    output_ports: [coarse_alpha]
+    options:
+      model_path: "${model_path}"
+      intra_op_threads: ${infer_threads}
+      max_normalize: ${max_normalize}
+      normalize_minmax: ${normalize_minmax}
+      mean_r: ${mean_r}
+      mean_g: ${mean_g}
+      mean_b: ${mean_b}
+      std_r: ${std_r}
+      std_g: ${std_g}
+      std_b: ${std_b}
+      resize_to_input: true
+      output_dtype: "u8"
+
+  - name: refine
+    kernel: GuidedFilter
+    executor: post
+    input_ports: [image, coarse_alpha]
+    output_ports: [refined_alpha]
+    options:
+      radius: ${guided_radius}
+      eps: ${guided_eps}
+      subsample: ${guided_subsample}
+      auto_resize_mask: true
+      output_dtype: "u8"
+
+  - name: feather
+    kernel: GaussianBlur
+    executor: post
+    input_ports: [refined_alpha]
+    output_ports: [feathered_alpha]
+    options:
+      sigma: ${feather_sigma}
+
+  - name: compose
+    kernel: AlphaCompose
+    executor: post
+    input_ports: [feathered_alpha]
+    output_ports: [silhouette_rgba]
+    options:
+      fill_color: [${fill_r}, ${fill_g}, ${fill_b}]
+
+  - name: writer
+    kernel: ImageWrite
+    executor: io
+    input_ports: [silhouette_rgba]
+    output_ports: [written]
+    options:
+      path: "${output_path}"
+
+  - name: sink
+    kernel: SinkKernel
+    executor: io
+    input_ports: [written]

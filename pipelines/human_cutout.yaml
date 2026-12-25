@@ -1,0 +1,80 @@
+# Pluginized Foreground Cutout / Background Composite Pipeline.
+#
+# Identical segmentation + GuidedFilter + GaussianBlur stages as human_silhouette.yaml,
+# but wires BOTH [image, feathered_alpha] into AlphaCompose to emit a transparent
+# foreground RGBA PNG cutout (or an opaque RGB composite if background_color is set).
+
+stats: full
+
+executors:
+  - { name: io,    type: ThreadPoolExecutor, num_threads: 1 }
+  - { name: infer, type: ThreadPoolExecutor, num_threads: 1 }
+  - { name: post,  type: ThreadPoolExecutor, num_threads: 2 }
+
+nodes:
+  - name: reader
+    kernel: ImageRead
+    executor: io
+    output_ports: [image]
+    options:
+      path: "${input_path}"
+
+  - name: segment
+    kernel: OnnxSegment
+    executor: infer
+    input_ports: [image]
+    output_ports: [coarse_alpha]
+    options:
+      model_path: "${model_path}"
+      intra_op_threads: ${infer_threads}
+      max_normalize: ${max_normalize}
+      normalize_minmax: ${normalize_minmax}
+      mean_r: ${mean_r}
+      mean_g: ${mean_g}
+      mean_b: ${mean_b}
+      std_r: ${std_r}
+      std_g: ${std_g}
+      std_b: ${std_b}
+      resize_to_input: true
+      output_dtype: "u8"
+
+  - name: refine
+    kernel: GuidedFilter
+    executor: post
+    input_ports: [image, coarse_alpha]
+    output_ports: [refined_alpha]
+    options:
+      radius: ${guided_radius}
+      eps: ${guided_eps}
+      subsample: ${guided_subsample}
+      auto_resize_mask: true
+      output_dtype: "u8"
+
+  - name: feather
+    kernel: GaussianBlur
+    executor: post
+    input_ports: [refined_alpha]
+    output_ports: [feathered_alpha]
+    options:
+      sigma: ${feather_sigma}
+
+  - name: compose
+    kernel: AlphaCompose
+    executor: post
+    input_ports: [image, feathered_alpha]
+    output_ports: [cutout_rgba]
+    options:
+      preserve_input_alpha: true
+
+  - name: writer
+    kernel: ImageWrite
+    executor: io
+    input_ports: [cutout_rgba]
+    output_ports: [written]
+    options:
+      path: "${output_path}"
+
+  - name: sink
+    kernel: SinkKernel
+    executor: io
+    input_ports: [written]

@@ -30,6 +30,7 @@
 #endif
 
 #include "coco_labels.hpp"
+#include "ort_common.hpp"
 
 namespace lmflow_onnx {
 
@@ -44,52 +45,6 @@ struct Detection {
 };
 
 namespace detail {
-
-inline const OrtApi* GetOrtApi() {
-  static const OrtApi* kApi = OrtGetApiBase()->GetApi(ORT_API_VERSION);
-  return kApi;
-}
-
-// Process-wide singleton OrtEnv (ONNX Runtime recommends one OrtEnv per process).
-inline OrtEnv* SharedOrtEnv(std::string* error_out) {
-  static std::mutex mu;
-  static OrtEnv* env = nullptr;
-  std::lock_guard<std::mutex> lock(mu);
-  if (env) return env;
-  const OrtApi* api = GetOrtApi();
-  if (!api) {
-    if (error_out) *error_out = "failed to resolve ONNX Runtime C API";
-    return nullptr;
-  }
-  OrtStatus* st = api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "lmflow_onnx", &env);
-  if (st) {
-    if (error_out) *error_out = api->GetErrorMessage(st);
-    api->ReleaseStatus(st);
-    env = nullptr;
-    return nullptr;
-  }
-  return env;
-}
-
-inline bool CheckOrt(const OrtApi* api, OrtStatus* status, std::string* err) {
-  if (!status) return true;
-  if (err) *err = api->GetErrorMessage(status);
-  api->ReleaseStatus(status);
-  return false;
-}
-
-inline std::basic_string<ORTCHAR_T> ToOrtPath(const std::string& utf8) {
-#if defined(_WIN32)
-  std::wstring out;
-  out.reserve(utf8.size());
-  for (unsigned char ch : utf8) out.push_back(static_cast<wchar_t>(ch));
-  return out;
-#else
-  return utf8;
-#endif
-}
-
-inline float Clamp01(float v) { return std::max(0.0f, std::min(1.0f, v)); }
 
 inline float ComputeIoU(const Detection& a, const Detection& b) {
   const float xx1 = std::max(a.x1, b.x1);
