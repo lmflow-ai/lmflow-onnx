@@ -355,8 +355,10 @@ def verify_shared_archive(archive: Path, cli_path: Path, expected_kernels: list[
                     f"found: {sorted(by_name)}"
                 )
             status = by_name[name].get("contract", {}).get("status")
-            if status != "declared":
-                raise RuntimeError(f"kernel {name!r} contract status is {status!r}, expected 'declared'")
+            if status not in ("declared", "dynamic"):
+                raise RuntimeError(
+                    f"kernel {name!r} contract status is {status!r}, expected 'declared' or 'dynamic'"
+                )
 
         # End-to-end plugin store verification: install + verify into isolated LMFLOW_PLUGIN_HOME.
         store_env = dict(base_env)
