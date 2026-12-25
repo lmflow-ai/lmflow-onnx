@@ -7,19 +7,19 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.7.1)"
+        description: "Release tag to build and publish (e.g. v0.8.0)"
         required: true
       lmflow_tag:
         description: "LMFlow native SDK release tag to build against"
         required: false
-        default: "v0.9.0"
+        default: "v0.10.0"
 
 permissions:
   contents: write
 
 env:
   LMFLOW_REPO: lmflow-ai/lmflow
-  LMFLOW_TAG: ${{ github.event.inputs.lmflow_tag || 'v0.9.0' }}
+  LMFLOW_TAG: ${{ github.event.inputs.lmflow_tag || 'v0.10.0' }}
   ORT_VERSION: "1.20.1"
 
 jobs:
@@ -126,7 +126,7 @@ jobs:
             --search-dir "${ORT_ROOT}/lib" \
             --extra-dep-doc "${ORT_ROOT}/LICENSE" \
             --extra-dep-doc "${ORT_ROOT}/ThirdPartyNotices.txt" \
-            --kernels "OnnxDetect,OnnxDrawBoxes,OnnxJsonSink" \
+            --kernels "OnnxDetect,OnnxDrawBoxes,OnnxJsonSink,OnnxSegment" \
             --out-dir dist
           # Hide /tmp/ort BEFORE verifying unpacked bundle so any dangling rpath/install_name fails immediately.
           mv /tmp/ort /tmp/ort.hidden
@@ -135,7 +135,7 @@ jobs:
           python3 scripts/package_plugin.py \
             --verify-archive "$ARCHIVE" \
             --verify-cli "/tmp/lmflow-sdk/bin/lmflow" \
-            --kernels "OnnxDetect,OnnxDrawBoxes,OnnxJsonSink"
+            --kernels "OnnxDetect,OnnxDrawBoxes,OnnxJsonSink,OnnxSegment"
           mv /tmp/ort.hidden /tmp/ort
 
       - uses: actions/upload-artifact@v4
@@ -272,7 +272,7 @@ jobs:
             --search-dir "$ortRoot/lib" `
             --extra-dep-doc "$ortRoot/LICENSE" `
             --extra-dep-doc "$ortRoot/ThirdPartyNotices.txt" `
-            --kernels "OnnxDetect,OnnxDrawBoxes,OnnxJsonSink" `
+            --kernels "OnnxDetect,OnnxDrawBoxes,OnnxJsonSink,OnnxSegment" `
             --out-dir dist
           Move-Item .cache/ort .cache/ort.hidden
           Remove-Item -Recurse -Force build
@@ -280,7 +280,7 @@ jobs:
           python scripts/package_plugin.py `
             --verify-archive "$archive" `
             --verify-cli "$PWD\.cache\lmflow-sdk\bin\lmflow.exe" `
-            --kernels "OnnxDetect,OnnxDrawBoxes,OnnxJsonSink"
+            --kernels "OnnxDetect,OnnxDrawBoxes,OnnxJsonSink,OnnxSegment"
           Move-Item .cache/ort.hidden .cache/ort
 
       - uses: actions/upload-artifact@v4
