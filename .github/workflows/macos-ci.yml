@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       lmflow_tag:
-        description: "LMFlow release tag to download the prebuilt native SDK from (e.g. v0.5.1; auto-detects or falls back to main)"
+        description: "LMFlow release tag to download the prebuilt native SDK from (e.g. v0.10.0; auto-detects or falls back to main)"
         required: false
         default: "auto"
 
@@ -20,6 +20,12 @@ permissions:
 concurrency:
   group: macos-ci-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  LMFLOW_REPO: lmflow-ai/lmflow
+  ORT_VERSION: "1.20.1"
+  PLUGIN_KERNELS: "OnnxDetect,OnnxDrawBoxes,OnnxInfer,OnnxJsonSink,OnnxSegment"
+  CI_PACKAGE_TAG: "v0.0.0-ci"
 
 jobs:
   build-and-test:
@@ -53,52 +59,74 @@ jobs:
       - name: Install Python dependencies for asset generator & benchmark
         run: python3 -m pip install --upgrade numpy pillow
 
-      - name: Cache ONNX Runtime C/C++ SDK (v1.20.1)
+      - name: Cache ONNX Runtime C/C++ SDK (v${{ env.ORT_VERSION }})
         id: cache-ort
         uses: actions/cache@v4
         with:
           path: /tmp/ort/${{ matrix.ort_dir }}
-          key: ort-${{ matrix.sdk_suffix }}-1.20.1
+          key: ort-${{ matrix.sdk_suffix }}-${{ env.ORT_VERSION }}
 
-      - name: Download ONNX Runtime C/C++ SDK (v1.20.1)
+      - name: Download ONNX Runtime C/C++ SDK (v${{ env.ORT_VERSION }})
         if: steps.cache-ort.outputs.cache-hit != 'true'
         run: |
           mkdir -p /tmp/ort
-          curl -fL --retry 5 --retry-delay 3 "${{ matrix.ort_url }}" -o /tmp/ort/ort.tgz
+          curl -fsSL --retry 5 --retry-delay 3 "${{ matrix.ort_url }}" -o /tmp/ort/ort.tgz
           tar -xzf /tmp/ort/ort.tgz -C /tmp/ort
           rm -f /tmp/ort/ort.tgz
 
-      - name: Resolve LMFlow native SDK (prebuilt release archive or main fallback)
+      - name: Resolve LMFlow SDK tag
+        id: lmflow-tag
         env:
           GH_TOKEN: ${{ github.token }}
           LMFLOW_TAG: ${{ inputs.lmflow_tag || 'auto' }}
+        run: |
+          set -euo pipefail
+          if [ "$LMFLOW_TAG" = "main" ]; then
+            TAG="main"
+          elif [ "$LMFLOW_TAG" = "auto" ]; then
+            TAG=$(gh release view --repo "$LMFLOW_REPO" --json tagName --jq .tagName 2>/dev/null || true)
+            if [ -z "$TAG" ]; then
+              TAG="main"
+            fi
+          else
+            TAG="$LMFLOW_TAG"
+          fi
+          echo "Resolved LMFlow SDK tag: ${TAG}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache prebuilt LMFlow SDK (${{ steps.lmflow-tag.outputs.tag }})
+        id: cache-lmflow-sdk
+        if: steps.lmflow-tag.outputs.tag != 'main'
+        uses: actions/cache@v4
+        with:
+          path: /tmp/lmflow-sdk
+          key: lmflow-sdk-${{ matrix.sdk_suffix }}-${{ steps.lmflow-tag.outputs.tag }}
+
+      - name: Acquire LMFlow native SDK (prebuilt release archive or main fallback)
+        if: steps.cache-lmflow-sdk.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.lmflow-tag.outputs.tag }}
           SDK_SUFFIX: ${{ matrix.sdk_suffix }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/lmflow-archive /tmp/lmflow-sdk
           USE_RELEASE=false
-          if [ "$LMFLOW_TAG" != "main" ]; then
-            if [ "$LMFLOW_TAG" = "auto" ]; then
-              TAG=$(gh release view --repo lmflow-ai/lmflow --json tagName --jq .tagName 2>/dev/null || true)
-            else
-              TAG="$LMFLOW_TAG"
-            fi
-            if [ -n "$TAG" ]; then
-              ASSET="lmflow-${TAG}-${SDK_SUFFIX}.tar.gz"
-              if gh release download "$TAG" --repo lmflow-ai/lmflow --pattern "$ASSET" --dir /tmp/lmflow-archive 2>/dev/null; then
-                tar xzf "/tmp/lmflow-archive/${ASSET}" -C /tmp/lmflow-sdk --strip-components=1
-                if grep -q "lmflow_add_plugin" /tmp/lmflow-sdk/lib/cmake/lmflow/lmflowConfig.cmake 2>/dev/null; then
-                  echo "Using prebuilt LMFlow SDK lmflow-ai/lmflow@${TAG} (${ASSET})"
-                  USE_RELEASE=true
-                else
-                  echo "Release ${TAG} predates lmflow_add_plugin; falling back to building lmflow-ai/lmflow@main"
-                  rm -rf /tmp/lmflow-sdk/*
-                fi
+          if [ "$TAG" != "main" ]; then
+            ASSET="lmflow-${TAG}-${SDK_SUFFIX}.tar.gz"
+            if gh release download "$TAG" --repo "$LMFLOW_REPO" --pattern "$ASSET" --dir /tmp/lmflow-archive 2>/dev/null; then
+              tar xzf "/tmp/lmflow-archive/${ASSET}" -C /tmp/lmflow-sdk --strip-components=1
+              if grep -q "lmflow_add_plugin" /tmp/lmflow-sdk/lib/cmake/lmflow/lmflowConfig.cmake 2>/dev/null; then
+                echo "Using prebuilt LMFlow SDK ${LMFLOW_REPO}@${TAG} (${ASSET})"
+                USE_RELEASE=true
+              else
+                echo "Release ${TAG} predates lmflow_add_plugin; falling back to building ${LMFLOW_REPO}@main"
+                rm -rf /tmp/lmflow-sdk/*
               fi
             fi
           fi
           if [ "$USE_RELEASE" = "false" ]; then
-            git clone --depth 1 https://github.com/lmflow-ai/lmflow.git /tmp/lmflow-src
+            git clone --depth 1 "https://github.com/${LMFLOW_REPO}.git" /tmp/lmflow-src
             cmake -S /tmp/lmflow-src -B /tmp/lmflow-build \
               -DCMAKE_BUILD_TYPE=Release \
               -DLMFLOW_BUILD_CLI=ON \
@@ -107,6 +135,7 @@ jobs:
             cmake --build /tmp/lmflow-build --parallel
             cmake --install /tmp/lmflow-build --prefix /tmp/lmflow-sdk
           fi
+          /tmp/lmflow-sdk/bin/lmflow --version
 
       - name: Configure and build lmflow-onnx plugin
         run: |
@@ -132,3 +161,29 @@ jobs:
             --frame-count 30 --input-width 160 --input-height 160 --tuned-concurrency 2 \
             --ort-root "/tmp/ort/${{ matrix.ort_dir }}" \
             --out-dir build/ci_bench_out
+
+      - name: Package relocatable plugin bundle and verify without ORT build tree
+        run: |
+          set -euo pipefail
+          trap 'if [ -d /tmp/ort.hidden ]; then mv /tmp/ort.hidden /tmp/ort; fi' EXIT
+          ORT_ROOT="/tmp/ort/${{ matrix.ort_dir }}"
+          python3 scripts/package_plugin.py \
+            --kind shared_plugin \
+            --name lmflow-onnx \
+            --repo lmflow-ai/lmflow-onnx \
+            --tag "${CI_PACKAGE_TAG}" \
+            --target "${{ matrix.sdk_suffix }}" \
+            --plugin-binary "build/liblmflow_onnx.dylib" \
+            --search-dir "${ORT_ROOT}/lib" \
+            --extra-dep-doc "${ORT_ROOT}/LICENSE" \
+            --extra-dep-doc "${ORT_ROOT}/ThirdPartyNotices.txt" \
+            --kernels "${PLUGIN_KERNELS}" \
+            --out-dir dist
+          # Hide /tmp/ort BEFORE verifying unpacked bundle so any dangling install_name fails immediately.
+          mv /tmp/ort /tmp/ort.hidden
+          rm -rf build
+          ARCHIVE=$(ls -1 dist/*.tar.gz | head -n 1)
+          python3 scripts/package_plugin.py \
+            --verify-archive "$ARCHIVE" \
+            --verify-cli "/tmp/lmflow-sdk/bin/lmflow" \
+            --kernels "${PLUGIN_KERNELS}"
